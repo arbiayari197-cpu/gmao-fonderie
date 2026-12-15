@@ -1,0 +1,1410 @@
+import json
+import re
+import urllib.parse
+import uuid
+from datetime import datetime
+from io import BytesIO
+
+import pandas as pd
+import qrcode
+import streamlit as st
+from supabase import Client, create_client
+
+st.set_page_config(
+    page_title="GMAO Fonderie — Presses Hydrauliques",
+    page_icon="🛠️",
+    layout="wide",
+)
+
+POSTE_OPTIONS = [
+    "Poste 1",
+    "Poste 2",
+    "Poste 3",
+    "Régime journalier",
+]
+
+SPECIALITE_OPTIONS = [
+    "Mécanique",
+    "Électrique",
+    "Responsable Maintenance",
+]
+
+DEFAULT_CONFIG = {
+    "app_url": "https://trkypjzobjougqhfurdu.supabase.co",
+    "machines": [
+        {"nom": "Presse Hydraulique 01", "etat": "Actif"},
+        {"nom": "Presse Hydraulique 02", "etat": "Actif"},
+        {"nom": "Presse Hydraulique 03", "etat": "Actif"},
+        {"nom": "Presse Hydraulique 04", "etat": "Actif"},
+        {"nom": "Presse Hydraulique 05", "etat": "Actif"},
+    ],
+    "types_panne": [
+        {"libelle": "Hydraulique (fuite / pression)", "statut": "Actif"},
+        {"libelle": "Électrique / Automate", "statut": "Actif"},
+        {"libelle": "Mécanique / Vérin / Moule", "statut": "Actif"},
+        {"libelle": "Sécurité / Capteur", "statut": "Actif"},
+        {"libelle": "Autre", "statut": "Actif"},
+    ],
+    "administrateurs": [
+        {
+            "nom": "Administrateur Principal",
+            "pin": "1234",
+            "contact": "",
+            "statut": "Actif",
+        }
+    ],
+    "demandeurs": [
+        {"nom": "Chef d'équipe poste 1", "pin": "1111", "contact": "", "poste": "Poste 1", "statut": "Actif"},
+        {"nom": "Responsable production poste 1", "pin": "1121", "contact": "", "poste": "Poste 1", "statut": "Actif"},
+        {"nom": "Chef d'équipe poste 2", "pin": "1112", "contact": "", "poste": "Poste 2", "statut": "Actif"},
+        {"nom": "Responsable production poste 2", "pin": "1122", "contact": "", "poste": "Poste 2", "statut": "Actif"},
+        {"nom": "Chef d'équipe poste 3", "pin": "1113", "contact": "", "poste": "Poste 3", "statut": "Actif"},
+        {"nom": "Responsable production poste 3", "pin": "1123", "contact": "", "poste": "Poste 3", "statut": "Actif"},
+    ],
+    "intervenants": [
+        {"nom": "Mécanicien poste 1", "pin": "2111", "contact": "", "poste": "Poste 1", "specialite": "Mécanique", "statut": "Actif"},
+        {"nom": "Électricien poste 1", "pin": "2121", "contact": "", "poste": "Poste 1", "specialite": "Électrique", "statut": "Actif"},
+        {"nom": "Mécanicien poste 2", "pin": "2112", "contact": "", "poste": "Poste 2", "specialite": "Mécanique", "statut": "Actif"},
+        {"nom": "Électricien poste 2", "pin": "2122", "contact": "", "poste": "Poste 2", "specialite": "Électrique", "statut": "Actif"},
+        {"nom": "Mécanicien poste 3", "pin": "2113", "contact": "", "poste": "Poste 3", "specialite": "Mécanique", "statut": "Actif"},
+        {"nom": "Électricien poste 3", "pin": "2123", "contact": "", "poste": "Poste 3", "specialite": "Électrique", "statut": "Actif"},
+        {
+            "nom": "Responsable Maintenance",
+            "pin": "2000",
+            "contact": "",
+            "poste": "Régime journalier",
+            "specialite": "Responsable Maintenance",
+            "statut": "Actif",
+        },
+    ],
+    "magasin_pr": [
+        {"nom": "Magasinier PR poste 1", "pin": "3111", "contact": "", "poste": "Poste 1", "statut": "Actif"},
+        {"nom": "Magasinier PR poste 2", "pin": "3112", "contact": "", "poste": "Poste 2", "statut": "Actif"},
+        {"nom": "Magasinier PR poste 3", "pin": "3113", "contact": "", "poste": "Poste 3", "statut": "Actif"},
+        {"nom": "Responsable MPR", "pin": "3000", "contact": "", "poste": "Régime journalier", "statut": "Actif"},
+    ],
+    "personnes_a_informer": [
+        {"nom": "Responsable Général Production", "contact": "", "statut": "Actif"},
+        {"nom": "Responsable Maintenance Général", "contact": "", "statut": "Actif"},
+        {"nom": "Directeur de Maintenance", "contact": "", "statut": "Actif"},
+        {"nom": "Directeur de Production", "contact": "", "statut": "Actif"},
+    ],
+}
+
+TICKET_COLUMNS = [
+    "id",
+    "date_creation",
+    "date_intervention",
+    "demandeur",
+    "poste_demandeur",
+    "machine",
+    "type_panne",
+    "urgence",
+    "mode_notification",
+    "destinataires_office",
+    "destinataires_informes",
+    "statut",
+    "duree_heures",
+    "cout_main_oeuvre",
+    "piece_rechange",
+    "cout_pieces",
+    "commentaire",
+]
+
+
+@st.cache_resource
+def get_supabase() -> Client:
+    url = st.secrets["supabase"]["url"]
+    key = st.secrets["supabase"]["key"]
+    return create_client(url, key)
+
+
+def infer_poste_from_label(label: str) -> str | None:
+    txt = (label or "").lower()
+    if re.search(r"\bposte\s*1\b", txt):
+        return "Poste 1"
+    if re.search(r"\bposte\s*2\b", txt):
+        return "Poste 2"
+    if re.search(r"\bposte\s*3\b", txt):
+        return "Poste 3"
+    if "journalier" in txt or "responsable maintenance" in txt or "responsable mpr" in txt:
+        return "Régime journalier"
+    return None
+
+
+def resolve_poste(poste_val: str, name_val: str = "", fallback: str = "Poste 1") -> str:
+    val = (poste_val or "").strip()
+    if val in POSTE_OPTIONS:
+        return val
+    inferred = infer_poste_from_label(name_val)
+    if inferred in POSTE_OPTIONS:
+        return inferred
+    return fallback
+
+
+def infer_specialite(spec_val: str, name_val: str) -> str:
+    if spec_val in SPECIALITE_OPTIONS:
+        return spec_val
+    low = (name_val or "").lower()
+    if "responsable" in low:
+        return "Responsable Maintenance"
+    if "electr" in low or "électr" in low:
+        return "Électrique"
+    return "Mécanique"
+
+
+def normalize_config(loaded: dict) -> dict:
+    merged = json.loads(json.dumps(DEFAULT_CONFIG))
+    if not loaded:
+        return merged
+
+    if "app_url" in loaded and loaded["app_url"]:
+        merged["app_url"] = loaded["app_url"]
+
+    if "machines" in loaded and isinstance(loaded["machines"], list):
+        norm_m = []
+        for m in loaded["machines"]:
+            if isinstance(m, str) and m.strip():
+                norm_m.append({"nom": m.strip(), "etat": "Actif"})
+            elif isinstance(m, dict) and m.get("nom", "").strip():
+                etat = m.get("etat", "Actif")
+                norm_m.append({"nom": m["nom"].strip(), "etat": etat if etat in ("Actif", "En arrêt") else "Actif"})
+        if norm_m:
+            merged["machines"] = norm_m
+
+    if "types_panne" in loaded and isinstance(loaded["types_panne"], list):
+        norm_t = []
+        for t in loaded["types_panne"]:
+            if isinstance(t, str) and t.strip():
+                norm_t.append({"libelle": t.strip(), "statut": "Actif"})
+            elif isinstance(t, dict) and t.get("libelle", "").strip():
+                st_val = t.get("statut", "Actif")
+                norm_t.append({"libelle": t["libelle"].strip(), "statut": st_val if st_val in ("Actif", "Inactif") else "Actif"})
+        if norm_t:
+            merged["types_panne"] = norm_t
+
+    if "administrateurs" in loaded and isinstance(loaded["administrateurs"], list) and loaded["administrateurs"]:
+        norm_adm = []
+        for a in loaded["administrateurs"]:
+            if isinstance(a, dict) and a.get("nom", "").strip():
+                norm_adm.append(
+                    {
+                        "nom": a["nom"].strip(),
+                        "pin": str(a.get("pin", "1234")).strip() or "1234",
+                        "contact": str(a.get("contact", "")).strip(),
+                        "statut": a.get("statut", "Actif") if a.get("statut") in ("Actif", "Inactif") else "Actif",
+                    }
+                )
+        if norm_adm:
+            merged["administrateurs"] = norm_adm
+    elif "admin_nom" in loaded or "admin_pin" in loaded:
+        merged["administrateurs"] = [
+            {
+                "nom": str(loaded.get("admin_nom", "Administrateur Principal")).strip(),
+                "pin": str(loaded.get("admin_pin", "1234")).strip(),
+                "contact": "",
+                "statut": "Actif",
+            }
+        ]
+
+    dem_src = loaded.get("demandeurs") or loaded.get("equipe_production")
+    if isinstance(dem_src, list) and dem_src:
+        norm_dem = []
+        for d in dem_src:
+            if isinstance(d, dict) and d.get("nom", "").strip():
+                nom = d["nom"].strip()
+                norm_dem.append(
+                    {
+                        "nom": nom,
+                        "pin": str(d.get("pin", "1111")).strip() or "1111",
+                        "contact": str(d.get("contact", "")).strip(),
+                        "poste": resolve_poste(d.get("poste", ""), nom, fallback="Poste 1"),
+                        "statut": d.get("statut", "Actif") if d.get("statut") in ("Actif", "Inactif") else "Actif",
+                    }
+                )
+        if norm_dem:
+            merged["demandeurs"] = norm_dem
+
+    if "intervenants" in loaded and isinstance(loaded["intervenants"], list) and loaded["intervenants"]:
+        norm_int = []
+        for iv in loaded["intervenants"]:
+            if isinstance(iv, dict) and iv.get("nom", "").strip():
+                nom = iv["nom"].strip()
+                norm_int.append(
+                    {
+                        "nom": nom,
+                        "pin": str(iv.get("pin", "2222")).strip() or "2222",
+                        "contact": str(iv.get("contact", "")).strip(),
+                        "poste": resolve_poste(iv.get("poste", ""), nom, fallback="Poste 1"),
+                        "specialite": infer_specialite(iv.get("specialite", ""), nom),
+                        "statut": iv.get("statut", "Actif") if iv.get("statut") in ("Actif", "Inactif") else "Actif",
+                    }
+                )
+        if norm_int:
+            merged["intervenants"] = norm_int
+
+    if "magasin_pr" in loaded and isinstance(loaded["magasin_pr"], list) and loaded["magasin_pr"]:
+        norm_pr = []
+        for pr in loaded["magasin_pr"]:
+            if isinstance(pr, dict) and pr.get("nom", "").strip():
+                nom = pr["nom"].strip()
+                norm_pr.append(
+                    {
+                        "nom": nom,
+                        "pin": str(pr.get("pin", "3333")).strip() or "3333",
+                        "contact": str(pr.get("contact", "")).strip(),
+                        "poste": resolve_poste(pr.get("poste", ""), nom, fallback="Poste 1"),
+                        "statut": pr.get("statut", "Actif") if pr.get("statut") in ("Actif", "Inactif") else "Actif",
+                    }
+                )
+        if norm_pr:
+            merged["magasin_pr"] = norm_pr
+
+    if "personnes_a_informer" in loaded and isinstance(loaded["personnes_a_informer"], list):
+        excluded_keywords = ("mécanicien", "mecanicien", "electricien", "électricien", "magasinier", "responsable mpr", "responsable maintenance fonderie")
+        norm_inf = []
+        for p in loaded["personnes_a_informer"]:
+            if isinstance(p, dict) and p.get("nom", "").strip():
+                nom = p["nom"].strip()
+                if any(k in nom.lower() for k in excluded_keywords):
+                    continue
+                norm_inf.append(
+                    {
+                        "nom": nom,
+                        "contact": str(p.get("contact", "")).strip(),
+                        "statut": p.get("statut", "Actif") if p.get("statut") in ("Actif", "Inactif") else "Actif",
+                    }
+                )
+        if norm_inf:
+            merged["personnes_a_informer"] = norm_inf
+
+    return merged
+
+
+def load_config(sb: Client) -> dict:
+    try:
+        res = sb.table("app_config").select("data").eq("id", "default").execute()
+        if res.data and len(res.data) > 0:
+            raw = res.data[0].get("data")
+            loaded = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            return normalize_config(loaded)
+    except Exception as exc:
+        st.warning(f"Lecture configuration Supabase : {exc}")
+    save_config(sb, DEFAULT_CONFIG)
+    return json.loads(json.dumps(DEFAULT_CONFIG))
+
+
+def save_config(sb: Client, config: dict) -> bool:
+    try:
+        sb.table("app_config").upsert(
+            {
+                "id": "default",
+                "data": config,
+                "updated_at": datetime.now().isoformat(),
+            }
+        ).execute()
+        return True
+    except Exception as exc:
+        st.error(f"Échec sauvegarde configuration : {exc}")
+        return False
+
+
+def load_tickets(sb: Client) -> pd.DataFrame:
+    try:
+        res = sb.table("tickets").select("*").order("date_creation", desc=True).execute()
+        rows = res.data or []
+        if not rows:
+            return pd.DataFrame(columns=TICKET_COLUMNS)
+        df = pd.DataFrame(rows)
+        for col in TICKET_COLUMNS:
+            if col not in df.columns:
+                df[col] = 0 if col in ("urgence", "duree_heures", "cout_main_oeuvre", "cout_pieces") else ""
+        for num_col in ("urgence", "duree_heures", "cout_main_oeuvre", "cout_pieces"):
+            df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0)
+        df["poste_demandeur"] = df.apply(
+            lambda r: resolve_poste(str(r.get("poste_demandeur", "")), str(r.get("demandeur", "")), fallback="Poste 1"),
+            axis=1,
+        )
+        return df[TICKET_COLUMNS]
+    except Exception as exc:
+        st.error(f"Erreur chargement tickets Supabase : {exc}")
+        return pd.DataFrame(columns=TICKET_COLUMNS)
+
+
+def create_ticket(sb: Client, payload: dict) -> bool:
+    try:
+        sb.table("tickets").insert(payload).execute()
+        return True
+    except Exception as exc:
+        st.error(f"Erreur création ticket : {exc}")
+        return False
+
+
+def update_ticket(sb: Client, ticket_id: str, updates: dict) -> bool:
+    try:
+        sb.table("tickets").update(updates).eq("id", ticket_id).execute()
+        return True
+    except Exception as exc:
+        st.error(f"Erreur mise à jour ticket : {exc}")
+        return False
+
+
+def make_qr_bytes(url: str) -> bytes:
+    qr = qrcode.QRCode(version=1, box_size=8, border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def get_all_machine_names(config: dict) -> list[str]:
+    return [m.get("nom", "").strip() for m in config.get("machines", []) if m.get("nom", "").strip()]
+
+
+def get_active_machine_names(config: dict) -> list[str]:
+    return [
+        m.get("nom", "").strip()
+        for m in config.get("machines", [])
+        if m.get("nom", "").strip() and m.get("etat", "Actif") == "Actif"
+    ]
+
+
+def get_active_types_panne(config: dict) -> list[str]:
+    return [
+        t.get("libelle", "").strip()
+        for t in config.get("types_panne", [])
+        if t.get("libelle", "").strip() and t.get("statut", "Actif") == "Actif"
+    ]
+
+
+def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[dict]:
+    """
+    Groupe 1 — Destinataires d'office :
+    - Magasinier PR du poste concerné + Responsable MPR (Régime journalier)
+    - Responsable Maintenance (Régime journalier)
+    - Intervenant du poste concerné filtré selon le type de panne :
+      * Électrique -> Électricien uniquement (pas le mécanicien)
+      * Mécanique (ou Hydraulique) -> Mécanicien uniquement (pas l'électricien)
+      * Autre / Sécurité -> Mécanicien et Électricien du poste
+    """
+    recipients = []
+    seen = set()
+    panne_low = (type_panne or "").lower()
+    is_elec = "electr" in panne_low or "électr" in panne_low or "automate" in panne_low
+    is_meca = "mecan" in panne_low or "mécan" in panne_low or "hydraul" in panne_low or "vérin" in panne_low or "moule" in panne_low
+
+    def add_rec(nom: str, contact: str, role_cible: str, user_target: str):
+        key = nom.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            recipients.append(
+                {
+                    "nom": nom.strip(),
+                    "contact": (contact or "").strip(),
+                    "role_cible": role_cible,
+                    "user_target": user_target.strip(),
+                }
+            )
+
+    # 1. Intervenants du poste concerné (selon spécialité) + Responsable Maintenance (Régime journalier)
+    for iv in config.get("intervenants", []):
+        if iv.get("statut", "Actif") != "Actif":
+            continue
+        nom = iv.get("nom", "").strip()
+        poste = resolve_poste(iv.get("poste", ""), nom, fallback="Poste 1")
+        spec = infer_specialite(iv.get("specialite", ""), nom)
+
+        if spec == "Responsable Maintenance" or poste == "Régime journalier":
+            add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
+            continue
+
+        if poste != user_poste:
+            continue
+
+        if is_elec and not is_meca:
+            if spec == "Électrique":
+                add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
+        elif is_meca and not is_elec:
+            if spec == "Mécanique":
+                add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
+        else:
+            add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
+
+    # 2. Magasinier PR du poste concerné + Responsable MPR (Régime journalier)
+    for pr in config.get("magasin_pr", []):
+        if pr.get("statut", "Actif") != "Actif":
+            continue
+        nom = pr.get("nom", "").strip()
+        poste = resolve_poste(pr.get("poste", ""), nom, fallback="Poste 1")
+        if poste == user_poste or poste == "Régime journalier":
+            add_rec(nom, pr.get("contact", ""), "Magasin PR", nom)
+
+    return recipients
+
+
+def get_optional_personnes_a_informer(config: dict) -> list[dict]:
+    result = []
+    for idx, p in enumerate(config.get("personnes_a_informer", [])):
+        if p.get("statut", "Actif") != "Actif":
+            continue
+        nom = p.get("nom", "").strip()
+        if not nom:
+            continue
+        result.append(
+            {
+                "key": f"chk_opt_inf_{idx}_{nom}",
+                "nom": nom,
+                "contact": p.get("contact", "").strip(),
+                "role_cible": "Personne à informer",
+                "user_target": nom,
+            }
+        )
+    return result
+
+
+def clean_phone_for_wa(contact: str) -> str:
+    return re.sub(r"\D", "", contact or "")
+
+
+def extract_ticket_id_from_text(text: str) -> str:
+    m = re.search(r"\bTCK-[A-Z0-9]{4,12}\b", (text or "").upper())
+    return m.group(0) if m else ""
+
+
+def build_ticket_action_url(config: dict, ticket_id: str, role_cible: str, user_target: str) -> str:
+    base_url = (config.get("app_url") or "").strip().rstrip("/")
+    role_slug = {
+        "Intervenants": "intervenants",
+        "Magasin PR": "magasin_pr",
+        "Personne à informer": "intervenants",
+    }.get(role_cible, "intervenants")
+    params = urllib.parse.urlencode({"ticket": ticket_id, "role": role_slug, "user": user_target})
+    if base_url.startswith("http://") or base_url.startswith("https://"):
+        sep = "&" if "?" in base_url else "?"
+        return f"{base_url}{sep}{params}"
+    return f"?{params}"
+
+
+def build_whatsapp_message(ticket: dict, config: dict, role_cible: str, user_target: str) -> str:
+    action_url = build_ticket_action_url(config, ticket["id"], role_cible, user_target)
+    lines = [
+        f"🚨 *DEMANDE D'INTERVENTION — {ticket['id']}*",
+        f"• *Machine :* {ticket['machine']}",
+        f"• *Type de panne :* {ticket['type_panne']}",
+        f"• *Urgence :* {ticket['urgence']}/5",
+        f"• *Demandeur :* {ticket['demandeur']} ({ticket.get('poste_demandeur', '')})",
+        f"• *Date :* {ticket['date_creation']}",
+    ]
+    if ticket.get("commentaire"):
+        lines.append(f"• *Description :* {ticket['commentaire']}")
+    lines.append(f"• *Accès direct ticket ({user_target}) :* {action_url}")
+    return "\n".join(lines)
+
+
+def build_whatsapp_links(ticket: dict, recipients: list[dict], config: dict) -> list[dict]:
+    links = []
+    for item in recipients:
+        nom = item["nom"]
+        role_cible = item["role_cible"]
+        user_target = item.get("user_target", nom)
+        encoded = urllib.parse.quote(build_whatsapp_message(ticket, config, role_cible, user_target))
+        digits = clean_phone_for_wa(item.get("contact", ""))
+        if len(digits) >= 8:
+            url = f"https://wa.me/{digits}?text={encoded}"
+            has_phone = True
+        else:
+            url = f"https://wa.me/?text={encoded}"
+            has_phone = False
+        links.append(
+            {
+                "nom": nom,
+                "role_cible": role_cible,
+                "url": url,
+                "has_phone": has_phone,
+            }
+        )
+    return links
+
+
+# --- Vérification des secrets ---
+if "supabase" not in st.secrets or not st.secrets["supabase"].get("url") or not st.secrets["supabase"].get("key"):
+    st.error("Configuration manquante dans `.streamlit/secrets.toml` : ajoutez `[supabase]`, `url` et `key`.")
+    st.stop()
+
+supabase = get_supabase()
+config = load_config(supabase)
+df_tickets = load_tickets(supabase)
+
+query_machine = st.query_params.get("machine", "")
+query_ticket = extract_ticket_id_from_text(st.query_params.get("ticket", ""))
+query_role_param = (st.query_params.get("role", "") or "").strip().lower()
+query_user_param = (st.query_params.get("user", "") or "").strip()
+
+# --- État de session ---
+if "role" not in st.session_state:
+    st.session_state.role = None
+if "user_name" not in st.session_state:
+    st.session_state.user_name = ""
+if "user_poste" not in st.session_state:
+    st.session_state.user_poste = "Poste 1"
+if "user_specialite" not in st.session_state:
+    st.session_state.user_specialite = ""
+if "last_wa_ticket" not in st.session_state:
+    st.session_state.last_wa_ticket = None
+if "active_ticket_id" not in st.session_state:
+    st.session_state.active_ticket_id = query_ticket
+
+if query_ticket and not st.session_state.active_ticket_id:
+    st.session_state.active_ticket_id = query_ticket
+
+# --- Barre latérale : Connexion ---
+st.sidebar.title("🏭 GMAO Fonderie")
+
+if st.session_state.role is None:
+    st.sidebar.subheader("Connexion")
+    role_options = [
+        "Demandeurs",
+        "Intervenants",
+        "Magasin PR",
+        "Administrateur",
+    ]
+    default_role_idx = 0
+    if query_role_param in ("intervenants", "maintenance"):
+        default_role_idx = 1
+    elif query_role_param == "magasin_pr":
+        default_role_idx = 2
+    elif query_role_param == "administrateur":
+        default_role_idx = 3
+
+    role_choice = st.sidebar.selectbox("Profil d'accès", role_options, index=default_role_idx)
+
+    selected_user_label = ""
+    selected_user_poste = "Poste 1"
+    selected_user_spec = ""
+    expected_pin = ""
+
+    if role_choice == "Administrateur":
+        admins = [a for a in config.get("administrateurs", []) if a.get("statut", "Actif") == "Actif"]
+        if not admins:
+            st.sidebar.error("Aucun administrateur actif.")
+            st.stop()
+        noms_adm = [a["nom"] for a in admins]
+        selected_user_label = st.sidebar.selectbox("Administrateur", noms_adm)
+        for a in admins:
+            if a["nom"] == selected_user_label:
+                expected_pin = str(a["pin"])
+                selected_user_poste = "Régime journalier"
+                break
+
+    elif role_choice == "Demandeurs":
+        dems = [d for d in config.get("demandeurs", []) if d.get("statut", "Actif") == "Actif"]
+        if not dems:
+            st.sidebar.warning("Aucun demandeur actif.")
+            st.stop()
+        noms_dem = [d["nom"] for d in dems]
+        selected_user_label = st.sidebar.selectbox("Demandeur", noms_dem)
+        for d in dems:
+            if d["nom"] == selected_user_label:
+                expected_pin = str(d["pin"])
+                selected_user_poste = resolve_poste(d.get("poste", ""), selected_user_label, fallback="Poste 1")
+                break
+
+    elif role_choice == "Intervenants":
+        ints = [iv for iv in config.get("intervenants", []) if iv.get("statut", "Actif") == "Actif"]
+        if not ints:
+            st.sidebar.warning("Aucun intervenant actif.")
+            st.stop()
+        noms_int = [iv["nom"] for iv in ints]
+        def_i = noms_int.index(query_user_param) if query_user_param in noms_int else 0
+        selected_user_label = st.sidebar.selectbox("Intervenant", noms_int, index=def_i)
+        for iv in ints:
+            if iv["nom"] == selected_user_label:
+                expected_pin = str(iv["pin"])
+                selected_user_poste = resolve_poste(iv.get("poste", ""), selected_user_label, fallback="Poste 1")
+                selected_user_spec = infer_specialite(iv.get("specialite", ""), selected_user_label)
+                break
+        wa_ref_input = st.sidebar.text_input(
+            "Ticket WhatsApp (optionnel)",
+            value=st.session_state.active_ticket_id or query_ticket,
+            placeholder="TCK-XXXXXX",
+        )
+        tid = extract_ticket_id_from_text(wa_ref_input)
+        if tid:
+            st.session_state.active_ticket_id = tid
+
+    elif role_choice == "Magasin PR":
+        prs = [pr for pr in config.get("magasin_pr", []) if pr.get("statut", "Actif") == "Actif"]
+        if not prs:
+            st.sidebar.warning("Aucun membre actif dans Magasin PR.")
+            st.stop()
+        noms_pr = [pr["nom"] for pr in prs]
+        def_p = noms_pr.index(query_user_param) if query_user_param in noms_pr else 0
+        selected_user_label = st.sidebar.selectbox("Magasin PR", noms_pr, index=def_p)
+        for pr in prs:
+            if pr["nom"] == selected_user_label:
+                expected_pin = str(pr["pin"])
+                selected_user_poste = resolve_poste(pr.get("poste", ""), selected_user_label, fallback="Poste 1")
+                break
+        wa_ref_input = st.sidebar.text_input(
+            "Ticket WhatsApp (optionnel)",
+            value=st.session_state.active_ticket_id or query_ticket,
+            placeholder="TCK-XXXXXX",
+        )
+        tid = extract_ticket_id_from_text(wa_ref_input)
+        if tid:
+            st.session_state.active_ticket_id = tid
+
+    pin_input = st.sidebar.text_input("Code PIN", type="password")
+    if st.sidebar.button("Se connecter", use_container_width=True):
+        if pin_input == expected_pin:
+            st.session_state.role = role_choice
+            st.session_state.user_name = selected_user_label
+            st.session_state.user_poste = selected_user_poste
+            st.session_state.user_specialite = selected_user_spec
+            st.rerun()
+        else:
+            st.sidebar.error("Code PIN incorrect.")
+    st.info("Connectez-vous via le menu de gauche pour accéder à votre espace.")
+    st.stop()
+
+role = st.session_state.role
+is_resp_maintenance = (
+    role == "Intervenants"
+    and (
+        st.session_state.user_specialite == "Responsable Maintenance"
+        or st.session_state.user_poste == "Régime journalier"
+    )
+)
+
+st.sidebar.success(f"Connecté : **{role}** — {st.session_state.user_name}")
+if role != "Administrateur":
+    st.sidebar.caption(f"Poste / Régime : **{st.session_state.user_poste}**")
+if st.session_state.active_ticket_id and role in ("Intervenants", "Magasin PR"):
+    st.sidebar.caption(f"Ticket lié : **{st.session_state.active_ticket_id}**")
+
+if st.sidebar.button("Déconnexion", use_container_width=True):
+    st.session_state.role = None
+    st.session_state.user_name = ""
+    st.session_state.user_poste = "Poste 1"
+    st.session_state.user_specialite = ""
+    st.session_state.last_wa_ticket = None
+    st.rerun()
+
+# --- Menus par rôle ---
+if role == "Demandeurs":
+    menus = ["Nouvelle demande", "Suivi demande"]
+elif role == "Intervenants":
+    if is_resp_maintenance:
+        menus = [
+            "Tableau de bord",
+            "Traitement des tickets",
+            "Historique par machine",
+            "Gestion (Mini-Admin)",
+        ]
+    else:
+        menus = ["Traitement des tickets", "Historique par machine"]
+elif role == "Magasin PR":
+    menus = ["Pièces de rechange (Ticket)", "Historique par machine"]
+else:
+    menus = [
+        "Tableau de bord",
+        "Traitement des tickets",
+        "Historique par machine",
+        "Nouvelle demande",
+        "QR Codes machines",
+        "Administration",
+    ]
+
+page = st.sidebar.radio("Navigation", menus)
+
+# --- Page 1 : Nouvelle demande ---
+if page == "Nouvelle demande":
+    st.header("🚨 Nouvelle demande d'intervention")
+    machines_actives = get_active_machine_names(config)
+    types_actifs = get_active_types_panne(config)
+    personnes_optionnelles = get_optional_personnes_a_informer(config)
+
+    if not machines_actives:
+        st.warning("Aucune machine n'est actuellement à l'état **Actif**.")
+        st.stop()
+
+    if not types_actifs:
+        st.warning("Aucun type de panne n'est actuellement à l'état **Actif**.")
+        st.stop()
+
+    default_idx = 0
+    if query_machine in machines_actives:
+        default_idx = machines_actives.index(query_machine)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        machine = st.selectbox("Machine concernée (Actives)", machines_actives, index=default_idx)
+        type_panne = st.selectbox("Type de panne", types_actifs)
+        urgence = st.slider("Niveau d'urgence (1 = faible, 5 = arrêt critique)", 1, 5, 4)
+    with col2:
+        demandeur = st.text_input("Demandeur", value=st.session_state.user_name)
+        mode_notif = st.selectbox("Mode de notification", ["WhatsApp", "Appel direct", "Tableau GMAO"])
+
+    poste_cible = resolve_poste(st.session_state.user_poste, demandeur, fallback="Poste 1")
+    auto_recipients = get_auto_recipients(config, poste_cible, type_panne)
+
+    st.markdown("**1. Destinataires informés d'office (automatiques)**")
+    if auto_recipients:
+        st.info(" • ".join([r["nom"] for r in auto_recipients]))
+    else:
+        st.caption("Aucun destinataire d'office configuré pour ce poste.")
+
+    st.markdown("**2. Personnes à informer (au choix selon la gravité)**")
+    checked_optionals = []
+    if personnes_optionnelles:
+        chk_cols = st.columns(2)
+        for idx, item in enumerate(personnes_optionnelles):
+            with chk_cols[idx % 2]:
+                if st.checkbox(item["nom"], value=False, key=item["key"]):
+                    checked_optionals.append(item)
+    else:
+        st.caption("Aucune personne optionnelle configurée.")
+
+    commentaire = st.text_area("Description du problème / symptômes observés")
+
+    if st.button("Envoyer la demande", type="primary"):
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        office_names = [x["nom"] for x in auto_recipients]
+        opt_names = [x["nom"] for x in checked_optionals]
+        all_recipients = auto_recipients + checked_optionals
+
+        new_row = {
+            "id": f"TCK-{uuid.uuid4().hex[:6].upper()}",
+            "date_creation": now_str,
+            "date_intervention": "",
+            "demandeur": demandeur.strip() or st.session_state.user_name,
+            "poste_demandeur": poste_cible,
+            "machine": machine,
+            "type_panne": type_panne,
+            "urgence": int(urgence),
+            "mode_notification": mode_notif,
+            "destinataires_office": ", ".join(office_names),
+            "destinataires_informes": ", ".join(opt_names),
+            "statut": "Ouverte",
+            "duree_heures": 0.0,
+            "cout_main_oeuvre": 0.0,
+            "piece_rechange": "",
+            "cout_pieces": 0.0,
+            "commentaire": commentaire.strip(),
+        }
+        if create_ticket(supabase, new_row):
+            wa_links = build_whatsapp_links(new_row, all_recipients, config)
+            st.session_state.last_wa_ticket = {
+                "ticket": new_row,
+                "wa_links": wa_links,
+            }
+            st.rerun()
+
+    if st.session_state.last_wa_ticket:
+        last_info = st.session_state.last_wa_ticket
+        t_data = last_info["ticket"]
+        wa_links = last_info.get("wa_links", [])
+        st.success(f"Demande **{t_data['id']}** enregistrée pour **{t_data['machine']}**.")
+
+        if wa_links:
+            st.markdown("**Envoyer sur WhatsApp aux personnes ciblées :**")
+            btn_cols = st.columns(2)
+            for idx, link_info in enumerate(wa_links):
+                badge = "" if link_info["has_phone"] else " (choisir contact)"
+                with btn_cols[idx % 2]:
+                    st.markdown(
+                        f'<a href="{link_info["url"]}" target="_blank" style="display:block;margin-bottom:0.5rem;'
+                        f'padding:0.55rem 1rem;background-color:#25D366;color:white;font-weight:600;'
+                        f'text-decoration:none;border-radius:0.5rem;text-align:center;">'
+                        f'📲 {link_info["nom"]}{badge}</a>',
+                        unsafe_allow_html=True,
+                    )
+
+# --- Page 2 : Suivi demande (Demandeurs uniquement — filtré par poste) ---
+elif page == "Suivi demande":
+    st.header("📋 Suivi de mes demandes")
+    user_p = resolve_poste(st.session_state.user_poste, st.session_state.user_name, fallback="Poste 1")
+    st.caption(f"Demandeur : **{st.session_state.user_name}** — Poste : **{user_p}**")
+
+    if df_tickets.empty:
+        st.info("Aucune demande enregistrée pour le moment.")
+    else:
+        df_user = df_tickets[df_tickets["poste_demandeur"] == user_p]
+        if df_user.empty:
+            st.info(f"Aucune demande enregistrée pour **{user_p}**.")
+        else:
+            st.dataframe(df_user, use_container_width=True, hide_index=True)
+
+# --- Page 3 : Traitement des tickets (Intervenants & Administrateur) ---
+elif page == "Traitement des tickets":
+    st.header("🛠️ Traitement des tickets d'intervention")
+
+    if df_tickets.empty:
+        st.info("Aucun ticket enregistré pour le moment.")
+    else:
+        wa_msg_box = st.text_input(
+            "Référence ou message WhatsApp du ticket",
+            value=st.session_state.active_ticket_id or "",
+            placeholder="Collez le message WhatsApp ou saisissez TCK-XXXXXX",
+        )
+        extracted_id = extract_ticket_id_from_text(wa_msg_box)
+        if extracted_id:
+            st.session_state.active_ticket_id = extracted_id
+
+        # Filtrage par poste et spécialité pour les intervenants de poste ; vue globale pour Responsable Maintenance et Admin
+        if role == "Intervenants" and not is_resp_maintenance:
+            df_visible = df_tickets[df_tickets["poste_demandeur"] == st.session_state.user_poste].copy()
+            if st.session_state.user_specialite == "Électrique":
+                df_visible = df_visible[
+                    ~df_visible["type_panne"].str.lower().str.contains("mécan|mecan|hydraul", na=False)
+                ]
+            elif st.session_state.user_specialite == "Mécanique":
+                df_visible = df_visible[
+                    ~df_visible["type_panne"].str.lower().str.contains("électr|electr|automate", na=False)
+                ]
+        else:
+            df_visible = df_tickets.copy()
+
+        if df_visible.empty:
+            st.info("Aucun ticket correspondant à votre poste / spécialité.")
+        else:
+            st.dataframe(df_visible, use_container_width=True, hide_index=True)
+
+            ticket_ids = df_visible["id"].tolist()
+            default_t_idx = ticket_ids.index(st.session_state.active_ticket_id) if st.session_state.active_ticket_id in ticket_ids else 0
+            selected_id = st.selectbox("Sélectionner le ticket à traiter", ticket_ids, index=default_t_idx)
+            st.session_state.active_ticket_id = selected_id
+            current = df_visible[df_visible["id"] == selected_id].iloc[0]
+
+            st.subheader(f"Intervention — Ticket {selected_id}")
+            with st.form("form_update_ticket"):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    statut_opts = ["Ouverte", "En cours", "Clôturée"]
+                    s_idx = statut_opts.index(current["statut"]) if current["statut"] in statut_opts else 0
+                    statut = st.selectbox("Statut", statut_opts, index=s_idx)
+                    date_interv = st.text_input(
+                        "Date d'intervention",
+                        value=str(current["date_intervention"] or datetime.now().strftime("%Y-%m-%d %H:%M")),
+                    )
+                with c2:
+                    duree = st.number_input("Durée arrêt / intervention (heures)", min_value=0.0, step=0.5, value=float(current["duree_heures"]))
+                    cout_mo = st.number_input("Coût main-d'œuvre", min_value=0.0, step=10.0, value=float(current["cout_main_oeuvre"]))
+                with c3:
+                    st.text_input("Pièce de rechange (Magasin PR)", value=str(current.get("piece_rechange") or ""), disabled=True)
+                    st.number_input("Coût pièces détachées (Magasin PR)", value=float(current["cout_pieces"]), disabled=True)
+
+                comm_update = st.text_area("Compte rendu / commentaire technique", value=str(current["commentaire"] or ""))
+                if st.form_submit_button("Enregistrer l'intervention", type="primary"):
+                    ok = update_ticket(
+                        supabase,
+                        selected_id,
+                        {
+                            "statut": statut,
+                            "date_intervention": date_interv.strip(),
+                            "duree_heures": float(duree),
+                            "cout_main_oeuvre": float(cout_mo),
+                            "commentaire": comm_update.strip(),
+                        },
+                    )
+                    if ok:
+                        st.success(f"Ticket **{selected_id}** mis à jour.")
+                        st.rerun()
+
+# --- Page 4 : Magasin PR (Pièces de rechange & coût) ---
+elif page == "Pièces de rechange (Ticket)":
+    st.header("🔩 Magasin PR — Saisie des pièces de rechange")
+
+    if df_tickets.empty:
+        st.info("Aucun ticket enregistré pour le moment.")
+    else:
+        wa_msg_box = st.text_input(
+            "Référence ou message WhatsApp du ticket",
+            value=st.session_state.active_ticket_id or "",
+            placeholder="Collez le message WhatsApp ou saisissez TCK-XXXXXX",
+        )
+        extracted_id = extract_ticket_id_from_text(wa_msg_box)
+        if extracted_id:
+            st.session_state.active_ticket_id = extracted_id
+
+        if st.session_state.user_poste == "Régime journalier":
+            df_pr = df_tickets.copy()
+        else:
+            df_pr = df_tickets[df_tickets["poste_demandeur"] == st.session_state.user_poste].copy()
+
+        if df_pr.empty:
+            st.info(f"Aucun ticket reçu pour **{st.session_state.user_poste}**.")
+        else:
+            st.dataframe(df_pr, use_container_width=True, hide_index=True)
+
+            ticket_ids = df_pr["id"].tolist()
+            default_t_idx = ticket_ids.index(st.session_state.active_ticket_id) if st.session_state.active_ticket_id in ticket_ids else 0
+            selected_id = st.selectbox("Sélectionner le ticket", ticket_ids, index=default_t_idx)
+            st.session_state.active_ticket_id = selected_id
+            current = df_pr[df_pr["id"] == selected_id].iloc[0]
+
+            st.subheader(f"Pièce de rechange — Ticket {selected_id}")
+            st.caption(
+                f"Machine : **{current['machine']}** | Panne : **{current['type_panne']}** | "
+                f"Demandeur : **{current['demandeur']}** ({current['poste_demandeur']})"
+            )
+            with st.form("form_magasin_pr"):
+                m1, m2 = st.columns([2, 1])
+                with m1:
+                    piece_nom = st.text_input(
+                        "Nom de la pièce de rechange",
+                        value=str(current.get("piece_rechange") or ""),
+                        placeholder="Ex. Distributeur hydraulique 4/3",
+                    )
+                with m2:
+                    piece_cout = st.number_input(
+                        "Coût de la pièce de rechange",
+                        min_value=0.0,
+                        step=5.0,
+                        value=float(current.get("cout_pieces") or 0.0),
+                    )
+                if st.form_submit_button("Enregistrer la pièce et son coût", type="primary"):
+                    ok = update_ticket(
+                        supabase,
+                        selected_id,
+                        {
+                            "piece_rechange": piece_nom.strip(),
+                            "cout_pieces": float(piece_cout),
+                        },
+                    )
+                    if ok:
+                        st.success(f"Pièce de rechange enregistrée sur **{selected_id}**.")
+                        st.rerun()
+
+# --- Page 5 : Tableau de bord ---
+elif page == "Tableau de bord":
+    st.header("📊 Indicateurs de maintenance")
+    total_tickets = len(df_tickets)
+    ouverts = int((df_tickets["statut"] != "Clôturée").sum()) if not df_tickets.empty else 0
+    heures_tot = float(df_tickets["duree_heures"].sum()) if not df_tickets.empty else 0.0
+    cout_tot = float((df_tickets["cout_main_oeuvre"] + df_tickets["cout_pieces"]).sum()) if not df_tickets.empty else 0.0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Tickets enregistrés", total_tickets)
+    m2.metric("Tickets actifs / ouverts", ouverts)
+    m3.metric("Heures d'arrêt cumulées", f"{heures_tot:.1f} h")
+    m4.metric("Coût total cumulé", f"{cout_tot:,.2f}")
+
+    if not df_tickets.empty:
+        st.subheader("Coûts et heures par machine")
+        summary = (
+            df_tickets.groupby("machine", as_index=False)
+            .agg(
+                nb_tickets=("id", "count"),
+                heures=("duree_heures", "sum"),
+                main_oeuvre=("cout_main_oeuvre", "sum"),
+                pieces=("cout_pieces", "sum"),
+            )
+        )
+        summary["cout_total"] = summary["main_oeuvre"] + summary["pieces"]
+        st.dataframe(summary, use_container_width=True, hide_index=True)
+
+# --- Page 6 : Historique par machine ---
+elif page == "Historique par machine":
+    st.header("🔎 Historique par machine")
+    all_machines = get_all_machine_names(config)
+    machine_sel = st.selectbox("Choisir une machine", all_machines)
+    etat_mach = next((m.get("etat", "Actif") for m in config.get("machines", []) if m.get("nom") == machine_sel), "Actif")
+    st.caption(f"État actuel de la machine : **{etat_mach}**")
+
+    sub = df_tickets[df_tickets["machine"] == machine_sel] if not df_tickets.empty else pd.DataFrame()
+    if sub.empty:
+        st.info(f"Aucune intervention enregistrée sur **{machine_sel}**.")
+    else:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Interventions", len(sub))
+        c2.metric("Durée cumulée", f"{sub['duree_heures'].sum():.1f} h")
+        c3.metric("Coût cumulé", f"{(sub['cout_main_oeuvre'] + sub['cout_pieces']).sum():,.2f}")
+        st.dataframe(sub, use_container_width=True, hide_index=True)
+
+# --- Page 7 : QR Codes machines ---
+elif page == "QR Codes machines":
+    st.header("📱 QR Codes par machine")
+    base_url = st.text_input("URL de base de l'application", value=config.get("app_url", ""))
+    machines_list = config.get("machines", [])
+    cols = st.columns(3)
+    for idx, m_obj in enumerate(machines_list):
+        mach = m_obj.get("nom", "")
+        etat = m_obj.get("etat", "Actif")
+        safe_param = mach.replace(" ", "+")
+        sep = "&" if "?" in base_url else "?"
+        target_url = f"{base_url.rstrip('/')}{sep}machine={safe_param}" if base_url else mach
+        with cols[idx % 3]:
+            st.image(make_qr_bytes(target_url), caption=f"{mach} [{etat}]", width=180)
+            st.caption(target_url)
+
+# --- Page 8 : Administration / Mini-Admin (Responsable Maintenance) ---
+elif page in ("Administration", "Gestion (Mini-Admin)"):
+    is_full_admin = role == "Administrateur"
+    st.header("⚙️ Administration complète" if is_full_admin else "⚙️ Gestion Maintenance (Mini-Admin)")
+
+    tab_names = [
+        "Machines",
+        "Types de panne",
+        "Demandeurs",
+        "Intervenants",
+        "Magasin PR",
+        "Personnes à informer",
+    ]
+    if is_full_admin:
+        tab_names.append("Administrateurs & URL")
+
+    tabs = st.tabs(tab_names)
+
+    # --- Onglet 1 : Machines ---
+    with tabs[0]:
+        st.subheader("Machines (Ajouter / Modifier / Supprimer)")
+        machines_list = config.get("machines", [])
+        if machines_list:
+            st.dataframe(pd.DataFrame(machines_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_mach", clear_on_submit=True):
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                m_nom = st.text_input("Nom de la machine")
+            with c2:
+                m_etat = st.selectbox("État", ["Actif", "En arrêt"])
+            if st.form_submit_button("Ajouter la machine", type="primary"):
+                if m_nom.strip():
+                    machines_list.append({"nom": m_nom.strip(), "etat": m_etat})
+                    config["machines"] = machines_list
+                    if save_config(supabase, config):
+                        st.success("Machine ajoutée.")
+                        st.rerun()
+
+        if machines_list:
+            m_names = [m["nom"] for m in machines_list]
+            sel_m = st.selectbox("Sélectionner une machine", m_names, key="sel_m_admin")
+            idx_m = m_names.index(sel_m)
+            cur_m = machines_list[idx_m]
+            with st.form("form_edit_mach"):
+                ec1, ec2 = st.columns([3, 1])
+                with ec1:
+                    em_nom = st.text_input("Nom", value=cur_m["nom"])
+                with ec2:
+                    em_etat = st.selectbox("État", ["Actif", "En arrêt"], index=0 if cur_m["etat"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                save_m = b1.form_submit_button("Enregistrer")
+                del_m = b2.form_submit_button("Supprimer la machine")
+                if save_m and em_nom.strip():
+                    machines_list[idx_m] = {"nom": em_nom.strip(), "etat": em_etat}
+                    config["machines"] = machines_list
+                    if save_config(supabase, config):
+                        st.success("Machine modifiée.")
+                        st.rerun()
+                if del_m:
+                    machines_list.pop(idx_m)
+                    config["machines"] = machines_list
+                    if save_config(supabase, config):
+                        st.success("Machine supprimée.")
+                        st.rerun()
+
+    # --- Onglet 2 : Types de panne ---
+    with tabs[1]:
+        st.subheader("Types de panne")
+        types_list = config.get("types_panne", [])
+        if types_list:
+            st.dataframe(pd.DataFrame(types_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_tp", clear_on_submit=True):
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                tp_lib = st.text_input("Intitulé du type de panne")
+            with c2:
+                tp_st = st.selectbox("Statut", ["Actif", "Inactif"])
+            if st.form_submit_button("Ajouter", type="primary"):
+                if tp_lib.strip():
+                    types_list.append({"libelle": tp_lib.strip(), "statut": tp_st})
+                    config["types_panne"] = types_list
+                    if save_config(supabase, config):
+                        st.success("Type de panne ajouté.")
+                        st.rerun()
+
+        if types_list:
+            t_names = [t["libelle"] for t in types_list]
+            sel_t = st.selectbox("Sélectionner un type de panne", t_names, key="sel_t_admin")
+            idx_t = t_names.index(sel_t)
+            cur_t = types_list[idx_t]
+            with st.form("form_edit_tp"):
+                et1, et2 = st.columns([3, 1])
+                with et1:
+                    et_lib = st.text_input("Intitulé", value=cur_t["libelle"])
+                with et2:
+                    et_st = st.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_t["statut"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                if b1.form_submit_button("Enregistrer") and et_lib.strip():
+                    types_list[idx_t] = {"libelle": et_lib.strip(), "statut": et_st}
+                    config["types_panne"] = types_list
+                    if save_config(supabase, config):
+                        st.success("Type de panne modifié.")
+                        st.rerun()
+                if b2.form_submit_button("Supprimer"):
+                    types_list.pop(idx_t)
+                    config["types_panne"] = types_list
+                    if save_config(supabase, config):
+                        st.success("Type de panne supprimé.")
+                        st.rerun()
+
+    # --- Onglet 3 : Demandeurs ---
+    with tabs[2]:
+        st.subheader("Demandeurs (Chefs d'équipe & Responsables production)")
+        dem_list = config.get("demandeurs", [])
+        if dem_list:
+            st.dataframe(pd.DataFrame(dem_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_dem", clear_on_submit=True):
+            c1, c2, c3, c4, c5 = st.columns([2.5, 1.2, 2, 1.6, 1.2])
+            d_nom = c1.text_input("Nom / Fonction")
+            d_pin = c2.text_input("PIN", value="1114")
+            d_tel = c3.text_input("Téléphone WhatsApp")
+            d_poste = c4.selectbox("Poste", ["Poste 1", "Poste 2", "Poste 3"])
+            d_st = c5.selectbox("Statut", ["Actif", "Inactif"])
+            if st.form_submit_button("Ajouter le demandeur", type="primary") and d_nom.strip():
+                dem_list.append({"nom": d_nom.strip(), "pin": d_pin.strip() or "1111", "contact": d_tel.strip(), "poste": d_poste, "statut": d_st})
+                config["demandeurs"] = dem_list
+                if save_config(supabase, config):
+                    st.success("Demandeur ajouté.")
+                    st.rerun()
+
+        if dem_list:
+            d_names = [d["nom"] for d in dem_list]
+            sel_d = st.selectbox("Sélectionner un demandeur", d_names, key="sel_d_admin")
+            idx_d = d_names.index(sel_d)
+            cur_d = dem_list[idx_d]
+            with st.form("form_edit_dem"):
+                c1, c2, c3, c4, c5 = st.columns([2.5, 1.2, 2, 1.6, 1.2])
+                ed_nom = c1.text_input("Nom", value=cur_d["nom"])
+                ed_pin = c2.text_input("PIN", value=str(cur_d["pin"]))
+                ed_tel = c3.text_input("Téléphone", value=cur_d.get("contact", ""))
+                p_opts = ["Poste 1", "Poste 2", "Poste 3"]
+                ed_poste = c4.selectbox("Poste", p_opts, index=p_opts.index(cur_d["poste"]) if cur_d["poste"] in p_opts else 0)
+                ed_st = c5.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_d["statut"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                if b1.form_submit_button("Enregistrer") and ed_nom.strip():
+                    dem_list[idx_d] = {"nom": ed_nom.strip(), "pin": ed_pin.strip() or "1111", "contact": ed_tel.strip(), "poste": ed_poste, "statut": ed_st}
+                    config["demandeurs"] = dem_list
+                    if save_config(supabase, config):
+                        st.success("Demandeur modifié.")
+                        st.rerun()
+                if b2.form_submit_button("Supprimer"):
+                    dem_list.pop(idx_d)
+                    config["demandeurs"] = dem_list
+                    if save_config(supabase, config):
+                        st.success("Demandeur supprimé.")
+                        st.rerun()
+
+    # --- Onglet 4 : Intervenants ---
+    with tabs[3]:
+        st.subheader("Intervenants (Mécaniciens, Électriciens, Responsable Maintenance)")
+        int_list = config.get("intervenants", [])
+        if int_list:
+            st.dataframe(pd.DataFrame(int_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_int", clear_on_submit=True):
+            c1, c2, c3, c4, c5, c6 = st.columns([2.2, 1.1, 1.8, 1.5, 1.6, 1.1])
+            i_nom = c1.text_input("Nom / Fonction")
+            i_pin = c2.text_input("PIN", value="2222")
+            i_tel = c3.text_input("Téléphone WhatsApp")
+            i_poste = c4.selectbox("Poste / Régime", POSTE_OPTIONS)
+            i_spec = c5.selectbox("Spécialité", SPECIALITE_OPTIONS)
+            i_st = c6.selectbox("Statut", ["Actif", "Inactif"])
+            if st.form_submit_button("Ajouter l'intervenant", type="primary") and i_nom.strip():
+                int_list.append(
+                    {
+                        "nom": i_nom.strip(),
+                        "pin": i_pin.strip() or "2222",
+                        "contact": i_tel.strip(),
+                        "poste": i_poste,
+                        "specialite": i_spec,
+                        "statut": i_st,
+                    }
+                )
+                config["intervenants"] = int_list
+                if save_config(supabase, config):
+                    st.success("Intervenant ajouté.")
+                    st.rerun()
+
+        if int_list:
+            i_names = [iv["nom"] for iv in int_list]
+            sel_i = st.selectbox("Sélectionner un intervenant", i_names, key="sel_i_admin")
+            idx_i = i_names.index(sel_i)
+            cur_i = int_list[idx_i]
+            with st.form("form_edit_int"):
+                c1, c2, c3, c4, c5, c6 = st.columns([2.2, 1.1, 1.8, 1.5, 1.6, 1.1])
+                ei_nom = c1.text_input("Nom", value=cur_i["nom"])
+                ei_pin = c2.text_input("PIN", value=str(cur_i["pin"]))
+                ei_tel = c3.text_input("Téléphone", value=cur_i.get("contact", ""))
+                ei_poste = c4.selectbox("Poste", POSTE_OPTIONS, index=POSTE_OPTIONS.index(cur_i["poste"]) if cur_i["poste"] in POSTE_OPTIONS else 0)
+                ei_spec = c5.selectbox("Spécialité", SPECIALITE_OPTIONS, index=SPECIALITE_OPTIONS.index(cur_i["specialite"]) if cur_i["specialite"] in SPECIALITE_OPTIONS else 0)
+                ei_st = c6.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_i["statut"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                if b1.form_submit_button("Enregistrer") and ei_nom.strip():
+                    int_list[idx_i] = {
+                        "nom": ei_nom.strip(),
+                        "pin": ei_pin.strip() or "2222",
+                        "contact": ei_tel.strip(),
+                        "poste": ei_poste,
+                        "specialite": ei_spec,
+                        "statut": ei_st,
+                    }
+                    config["intervenants"] = int_list
+                    if save_config(supabase, config):
+                        st.success("Intervenant modifié.")
+                        st.rerun()
+                if b2.form_submit_button("Supprimer"):
+                    int_list.pop(idx_i)
+                    config["intervenants"] = int_list
+                    if save_config(supabase, config):
+                        st.success("Intervenant supprimé.")
+                        st.rerun()
+
+    # --- Onglet 5 : Magasin PR ---
+    with tabs[4]:
+        st.subheader("Magasin PR (Magasiniers poste 1/2/3 & Responsable MPR)")
+        pr_list = config.get("magasin_pr", [])
+        if pr_list:
+            st.dataframe(pd.DataFrame(pr_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_pr", clear_on_submit=True):
+            c1, c2, c3, c4, c5 = st.columns([2.5, 1.2, 2, 1.6, 1.2])
+            pr_nom = c1.text_input("Nom / Fonction")
+            pr_pin = c2.text_input("PIN", value="3333")
+            pr_tel = c3.text_input("Téléphone WhatsApp")
+            pr_poste = c4.selectbox("Poste / Régime", POSTE_OPTIONS)
+            pr_st = c5.selectbox("Statut", ["Actif", "Inactif"])
+            if st.form_submit_button("Ajouter au Magasin PR", type="primary") and pr_nom.strip():
+                pr_list.append({"nom": pr_nom.strip(), "pin": pr_pin.strip() or "3333", "contact": pr_tel.strip(), "poste": pr_poste, "statut": pr_st})
+                config["magasin_pr"] = pr_list
+                if save_config(supabase, config):
+                    st.success("Membre Magasin PR ajouté.")
+                    st.rerun()
+
+        if pr_list:
+            pr_names = [p["nom"] for p in pr_list]
+            sel_pr = st.selectbox("Sélectionner un membre Magasin PR", pr_names, key="sel_pr_admin")
+            idx_pr = pr_names.index(sel_pr)
+            cur_pr = pr_list[idx_pr]
+            with st.form("form_edit_pr"):
+                c1, c2, c3, c4, c5 = st.columns([2.5, 1.2, 2, 1.6, 1.2])
+                epr_nom = c1.text_input("Nom", value=cur_pr["nom"])
+                epr_pin = c2.text_input("PIN", value=str(cur_pr["pin"]))
+                epr_tel = c3.text_input("Téléphone", value=cur_pr.get("contact", ""))
+                epr_poste = c4.selectbox("Poste", POSTE_OPTIONS, index=POSTE_OPTIONS.index(cur_pr["poste"]) if cur_pr["poste"] in POSTE_OPTIONS else 0)
+                epr_st = c5.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_pr["statut"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                if b1.form_submit_button("Enregistrer") and epr_nom.strip():
+                    pr_list[idx_pr] = {"nom": epr_nom.strip(), "pin": epr_pin.strip() or "3333", "contact": epr_tel.strip(), "poste": epr_poste, "statut": epr_st}
+                    config["magasin_pr"] = pr_list
+                    if save_config(supabase, config):
+                        st.success("Membre Magasin PR modifié.")
+                        st.rerun()
+                if b2.form_submit_button("Supprimer"):
+                    pr_list.pop(idx_pr)
+                    config["magasin_pr"] = pr_list
+                    if save_config(supabase, config):
+                        st.success("Membre Magasin PR supprimé.")
+                        st.rerun()
+
+    # --- Onglet 6 : Personnes à informer ---
+    with tabs[5]:
+        st.subheader("Personnes à informer (Direction / Responsables généraux)")
+        inf_list = config.get("personnes_a_informer", [])
+        if inf_list:
+            st.dataframe(pd.DataFrame(inf_list), use_container_width=True, hide_index=True)
+
+        with st.form("form_add_inf", clear_on_submit=True):
+            c1, c2, c3 = st.columns([3, 2, 1.2])
+            inf_nom = c1.text_input("Nom ou fonction (ex. Directeur de Production)")
+            inf_tel = c2.text_input("Téléphone WhatsApp")
+            inf_st = c3.selectbox("Statut", ["Actif", "Inactif"])
+            if st.form_submit_button("Ajouter", type="primary") and inf_nom.strip():
+                inf_list.append({"nom": inf_nom.strip(), "contact": inf_tel.strip(), "statut": inf_st})
+                config["personnes_a_informer"] = inf_list
+                if save_config(supabase, config):
+                    st.success("Personne à informer ajoutée.")
+                    st.rerun()
+
+        if inf_list:
+            inf_names = [p["nom"] for p in inf_list]
+            sel_inf = st.selectbox("Sélectionner une personne à informer", inf_names, key="sel_inf_admin")
+            idx_inf = inf_names.index(sel_inf)
+            cur_inf = inf_list[idx_inf]
+            with st.form("form_edit_inf"):
+                c1, c2, c3 = st.columns([3, 2, 1.2])
+                einf_nom = c1.text_input("Nom", value=cur_inf["nom"])
+                einf_tel = c2.text_input("Téléphone", value=cur_inf.get("contact", ""))
+                einf_st = c3.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_inf["statut"] == "Actif" else 1)
+                b1, b2 = st.columns(2)
+                if b1.form_submit_button("Enregistrer") and einf_nom.strip():
+                    inf_list[idx_inf] = {"nom": einf_nom.strip(), "contact": einf_tel.strip(), "statut": einf_st}
+                    config["personnes_a_informer"] = inf_list
+                    if save_config(supabase, config):
+                        st.success("Modifié.")
+                        st.rerun()
+                if b2.form_submit_button("Supprimer"):
+                    inf_list.pop(idx_inf)
+                    config["personnes_a_informer"] = inf_list
+                    if save_config(supabase, config):
+                        st.success("Supprimé.")
+                        st.rerun()
+
+    # --- Onglet 7 : Administrateurs & URL (Administrateur uniquement) ---
+    if is_full_admin:
+        with tabs[6]:
+            st.subheader("Administrateurs (Accès réservé à l'Administrateur)")
+            adm_list = config.get("administrateurs", [])
+            if adm_list:
+                st.dataframe(pd.DataFrame(adm_list), use_container_width=True, hide_index=True)
+
+            with st.form("form_add_adm", clear_on_submit=True):
+                c1, c2, c3, c4 = st.columns([2.5, 1.2, 2, 1.2])
+                a_nom = c1.text_input("Nom de l'administrateur")
+                a_pin = c2.text_input("PIN", value="1234")
+                a_tel = c3.text_input("Téléphone")
+                a_st = c4.selectbox("Statut", ["Actif", "Inactif"])
+                if st.form_submit_button("Ajouter un administrateur", type="primary") and a_nom.strip():
+                    adm_list.append({"nom": a_nom.strip(), "pin": a_pin.strip() or "1234", "contact": a_tel.strip(), "statut": a_st})
+                    config["administrateurs"] = adm_list
+                    if save_config(supabase, config):
+                        st.success("Administrateur ajouté.")
+                        st.rerun()
+
+            if adm_list:
+                a_names = [a["nom"] for a in adm_list]
+                sel_a = st.selectbox("Sélectionner un administrateur", a_names, key="sel_a_admin")
+                idx_a = a_names.index(sel_a)
+                cur_a = adm_list[idx_a]
+                with st.form("form_edit_adm"):
+                    c1, c2, c3, c4 = st.columns([2.5, 1.2, 2, 1.2])
+                    ea_nom = c1.text_input("Nom", value=cur_a["nom"])
+                    ea_pin = c2.text_input("PIN", value=str(cur_a["pin"]))
+                    ea_tel = c3.text_input("Téléphone", value=cur_a.get("contact", ""))
+                    ea_st = c4.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_a["statut"] == "Actif" else 1)
+                    b1, b2 = st.columns(2)
+                    if b1.form_submit_button("Enregistrer") and ea_nom.strip():
+                        adm_list[idx_a] = {"nom": ea_nom.strip(), "pin": ea_pin.strip() or "1234", "contact": ea_tel.strip(), "statut": ea_st}
+                        config["administrateurs"] = adm_list
+                        if save_config(supabase, config):
+                            st.success("Administrateur modifié.")
+                            st.rerun()
+                    if b2.form_submit_button("Supprimer") and len(adm_list) > 1:
+                        adm_list.pop(idx_a)
+                        config["administrateurs"] = adm_list
+                        if save_config(supabase, config):
+                            st.success("Administrateur supprimé.")
+                            st.rerun()
+
+            st.markdown("**URL publique de l'application**")
+            app_url_input = st.text_input("URL publique", value=config.get("app_url", ""))
+            if st.button("Enregistrer l'URL publique"):
+                config["app_url"] = app_url_input.strip()
+                if save_config(supabase, config):
+                    st.success("URL publique enregistrée.")
+                    st.rerun()
