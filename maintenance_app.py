@@ -560,7 +560,7 @@ if query_ticket and not st.session_state.active_ticket_id:
     st.session_state.active_ticket_id = query_ticket
 
 # --- Barre latérale : Connexion ---
-st.sidebar.title("🏭 GMAO Fonderie")
+st.sidebar.title("🏭 MAINTEX")
 
 if st.session_state.role is None:
     st.sidebar.subheader("Connexion")
