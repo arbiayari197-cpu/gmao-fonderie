@@ -11,7 +11,7 @@ import streamlit as st
 from supabase import Client, create_client
 
 st.set_page_config(
-    page_title="GMAO Fonderie — Presses Hydrauliques",
+    page_title="MAINTEX — Presses Hydrauliques",
     page_icon="🛠️",
     layout="wide",
 )
