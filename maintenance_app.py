@@ -473,6 +473,38 @@ def set_machine_etat_prod(sb: Client, config: dict, machine_nom: str, nouvel_eta
         save_config(sb, config)
 
 
+def sync_machine_etat_from_tickets(sb: Client, config: dict, machine_nom: str, exclude_ticket_id: str | None = None) -> None:
+    try:
+        res = sb.table("tickets").select("id,statut,etat_machine_decl").eq("machine", machine_nom).execute()
+        rows = res.data or []
+        has_active_stop = any(
+            r.get("id") != exclude_ticket_id
+            and r.get("statut") not in ("Clôturée", "Annulée")
+            and r.get("etat_machine_decl") == "En arrêt"
+            for r in rows
+        )
+        set_machine_etat_prod(sb, config, machine_nom, "En arrêt" if has_active_stop else "En production")
+    except Exception:
+        pass
+
+
+def is_ticket_unprocessed(row: pd.Series) -> bool:
+    statut = str(row.get("statut") or "")
+    intervenant = str(row.get("intervenant_nom") or "").strip()
+    piece = str(row.get("piece_rechange") or "").strip()
+    duree_mo = float(row.get("duree_mo_minutes") or 0.0)
+    cout_mo = float(row.get("cout_main_oeuvre") or 0.0)
+    cout_pr = float(row.get("cout_pieces") or 0.0)
+    return (
+        statut == "Ouverte"
+        and not intervenant
+        and not piece
+        and duree_mo == 0.0
+        and cout_mo == 0.0
+        and cout_pr == 0.0
+    )
+
+
 def load_tickets(sb: Client) -> pd.DataFrame:
     try:
         res = sb.table("tickets").select("*").order("date_creation", desc=True).execute()
@@ -510,6 +542,15 @@ def update_ticket(sb: Client, ticket_id: str, updates: dict) -> bool:
         return True
     except Exception as exc:
         st.error(f"Erreur mise à jour ticket : {exc}")
+        return False
+
+
+def delete_ticket(sb: Client, ticket_id: str) -> bool:
+    try:
+        sb.table("tickets").delete().eq("id", ticket_id).execute()
+        return True
+    except Exception as exc:
+        st.error(f"Erreur suppression ticket : {exc}")
         return False
 
 
@@ -589,7 +630,6 @@ def get_auto_recipients(
         elif role_sc == "Magasin PR":
             scanned_pr.append(nom_sc)
 
-    # 1. Intervenants : priorité aux scans actifs du poste/quart, sinon configuration fixe
     added_scanned_int = False
     if is_elec and not is_meca and scanned_int_elec:
         for nom_sc in scanned_int_elec:
@@ -630,7 +670,6 @@ def get_auto_recipients(
         else:
             add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
 
-    # 2. Magasin PR : priorité aux scans actifs du poste/quart, sinon configuration fixe
     if scanned_pr:
         for nom_sc in scanned_pr:
             add_rec(nom_sc, find_contact_in_config(config, nom_sc), "Magasin PR", nom_sc)
@@ -768,7 +807,6 @@ if query_ticket and not st.session_state.active_ticket_id:
 # --- Barre latérale : Connexion ---
 st.sidebar.title("🏭 MAINTEX")
 
-# Bandeau spécial si un membre de l'équipe scanne un QR code de prise de poste
 if query_prise_poste in ("POSTE1", "POSTE2", "POSTE3") and st.session_state.role is None:
     date_j, quart_j = determiner_quart_actuel()
     poste_lbl = poste_label_from_code(query_prise_poste)
@@ -922,6 +960,7 @@ is_resp_maintenance = (
         or st.session_state.user_poste == "Régime journalier"
     )
 )
+can_delete_ticket = (role == "Administrateur") or is_resp_maintenance
 
 st.sidebar.success(f"Connecté : **{role}** — {st.session_state.user_name}")
 if role != "Administrateur":
@@ -1102,11 +1141,42 @@ elif page == "Suivi demande":
     if df_tickets.empty:
         st.info("Aucune demande enregistrée pour le moment.")
     else:
-        df_user = df_tickets[df_tickets["poste_demandeur"] == user_p]
+        df_user = df_tickets[df_tickets["poste_demandeur"] == user_p].copy()
         if df_user.empty:
             st.info(f"Aucune demande enregistrée pour **{user_p}**.")
         else:
             st.dataframe(df_user, use_container_width=True, hide_index=True)
+
+            cancelable_ids = [
+                str(r["id"])
+                for _, r in df_user.iterrows()
+                if is_ticket_unprocessed(r)
+            ]
+            if cancelable_ids:
+                st.subheader("Annuler une demande non traitée")
+                st.caption("Seules les demandes encore **Ouverte** et non prises en charge (ni intervenant, ni Magasin PR) peuvent être annulées.")
+                sel_cancel = st.selectbox("Demande à annuler", cancelable_ids, key="sel_cancel_dem")
+                if st.button("🚫 Annuler la demande", type="secondary"):
+                    row_c = df_user[df_user["id"] == sel_cancel].iloc[0]
+                    now_str = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
+                    fin_arret_c = now_str if str(row_c.get("debut_arret") or "") else ""
+                    ok = update_ticket(
+                        supabase,
+                        sel_cancel,
+                        {
+                            "statut": "Annulée",
+                            "etat_machine_decl": "En production",
+                            "fin_arret": fin_arret_c,
+                            "duree_arret_heures": 0.0,
+                            "duree_heures": 0.0,
+                        },
+                    )
+                    if ok:
+                        sync_machine_etat_from_tickets(supabase, config, str(row_c["machine"]), exclude_ticket_id=sel_cancel)
+                        st.success(f"Demande **{sel_cancel}** annulée.")
+                        st.rerun()
+            else:
+                st.caption("Aucune demande éligible à l'annulation (les demandes déjà traitées ou annulées sont verrouillées).")
 
 # --- Page 3 : Traitement des tickets ---
 elif page == "Traitement des tickets":
@@ -1158,7 +1228,7 @@ elif page == "Traitement des tickets":
             with st.form("form_update_ticket"):
                 c1, c2, c3 = st.columns(3)
                 with c1:
-                    statut_opts = ["Ouverte", "En cours", "Clôturée"]
+                    statut_opts = ["Ouverte", "En cours", "Clôturée", "Annulée"]
                     s_idx = statut_opts.index(current["statut"]) if current["statut"] in statut_opts else 0
                     statut = st.selectbox("Statut du ticket", statut_opts, index=s_idx)
                     etat_cur = str(current.get("etat_machine_decl") or "En production")
@@ -1198,7 +1268,12 @@ elif page == "Traitement des tickets":
                     fin_arret_val = str(current.get("fin_arret") or "")
                     duree_arret_h = float(current.get("duree_arret_heures") or 0.0)
 
-                    if debut_arret_val and nouvel_etat_machine == "En production":
+                    if statut == "Annulée":
+                        nouvel_etat_machine = "En production"
+                        if debut_arret_val and not fin_arret_val:
+                            fin_arret_val = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
+                        duree_arret_h = 0.0
+                    elif debut_arret_val and nouvel_etat_machine == "En production":
                         if not fin_arret_val:
                             fin_arret_val = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
                         duree_arret_h = compute_duree_arret_heures(debut_arret_val, fin_arret_val)
@@ -1225,8 +1300,24 @@ elif page == "Traitement des tickets":
                         },
                     )
                     if ok:
-                        set_machine_etat_prod(supabase, config, str(current["machine"]), nouvel_etat_machine)
+                        sync_machine_etat_from_tickets(supabase, config, str(current["machine"]))
                         st.success(f"Ticket **{selected_id}** mis à jour — Coût MO : **{cout_mo_calc:.3f} DT**.")
+                        st.rerun()
+
+            if can_delete_ticket:
+                st.divider()
+                st.markdown("**Zone sensible — Suppression définitive**")
+                confirm_del = st.checkbox(
+                    f"Je confirme la suppression définitive du ticket **{selected_id}**",
+                    key=f"confirm_del_{selected_id}",
+                )
+                if st.button("🗑️ Supprimer le ticket", type="secondary", disabled=not confirm_del):
+                    mach_name = str(current["machine"])
+                    if delete_ticket(supabase, selected_id):
+                        if st.session_state.active_ticket_id == selected_id:
+                            st.session_state.active_ticket_id = ""
+                        sync_machine_etat_from_tickets(supabase, config, mach_name)
+                        st.success(f"Ticket **{selected_id}** supprimé.")
                         st.rerun()
 
 # --- Page 4 : Magasin PR ---
@@ -1298,7 +1389,7 @@ elif page == "Pièces de rechange (Ticket)":
 elif page == "Tableau de bord":
     st.header("📊 Indicateurs de maintenance")
     total_tickets = len(df_tickets)
-    ouverts = int((df_tickets["statut"] != "Clôturée").sum()) if not df_tickets.empty else 0
+    ouverts = int((~df_tickets["statut"].isin(["Clôturée", "Annulée"])).sum()) if not df_tickets.empty else 0
     heures_tot = float(df_tickets["duree_arret_heures"].sum()) if not df_tickets.empty else 0.0
     cout_tot = float((df_tickets["cout_main_oeuvre"] + df_tickets["cout_pieces"]).sum()) if not df_tickets.empty else 0.0
 
