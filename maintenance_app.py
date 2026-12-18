@@ -4,6 +4,7 @@ import urllib.parse
 import uuid
 from datetime import datetime
 from io import BytesIO
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import qrcode
@@ -16,11 +17,19 @@ st.set_page_config(
     layout="wide",
 )
 
+TUNIS_TZ = ZoneInfo("Africa/Tunis")
+
 POSTE_OPTIONS = [
     "Poste 1",
     "Poste 2",
     "Poste 3",
     "Régime journalier",
+]
+
+POSTE_QR_CODES = [
+    ("POSTE1", "Poste 1"),
+    ("POSTE2", "Poste 2"),
+    ("POSTE3", "Poste 3"),
 ]
 
 SPECIALITE_OPTIONS = [
@@ -30,13 +39,13 @@ SPECIALITE_OPTIONS = [
 ]
 
 DEFAULT_CONFIG = {
-    "app_url": "https://trkypjzobjougqhfurdu.supabase.co",
+    "app_url": "https://maintex-dqtlhvuptbdrcfduvhqfb4.streamlit.app",
     "machines": [
-        {"nom": "Presse Hydraulique 01", "etat": "Actif"},
-        {"nom": "Presse Hydraulique 02", "etat": "Actif"},
-        {"nom": "Presse Hydraulique 03", "etat": "Actif"},
-        {"nom": "Presse Hydraulique 04", "etat": "Actif"},
-        {"nom": "Presse Hydraulique 05", "etat": "Actif"},
+        {"nom": "Presse Hydraulique 01", "etat": "Actif", "etat_prod": "En production"},
+        {"nom": "Presse Hydraulique 02", "etat": "Actif", "etat_prod": "En production"},
+        {"nom": "Presse Hydraulique 03", "etat": "Actif", "etat_prod": "En production"},
+        {"nom": "Presse Hydraulique 04", "etat": "Actif", "etat_prod": "En production"},
+        {"nom": "Presse Hydraulique 05", "etat": "Actif", "etat_prod": "En production"},
     ],
     "types_panne": [
         {"libelle": "Hydraulique (fuite / pression)", "statut": "Actif"},
@@ -62,18 +71,19 @@ DEFAULT_CONFIG = {
         {"nom": "Responsable production poste 3", "pin": "1123", "contact": "", "poste": "Poste 3", "statut": "Actif"},
     ],
     "intervenants": [
-        {"nom": "Mécanicien poste 1", "pin": "2111", "contact": "", "poste": "Poste 1", "specialite": "Mécanique", "statut": "Actif"},
-        {"nom": "Électricien poste 1", "pin": "2121", "contact": "", "poste": "Poste 1", "specialite": "Électrique", "statut": "Actif"},
-        {"nom": "Mécanicien poste 2", "pin": "2112", "contact": "", "poste": "Poste 2", "specialite": "Mécanique", "statut": "Actif"},
-        {"nom": "Électricien poste 2", "pin": "2122", "contact": "", "poste": "Poste 2", "specialite": "Électrique", "statut": "Actif"},
-        {"nom": "Mécanicien poste 3", "pin": "2113", "contact": "", "poste": "Poste 3", "specialite": "Mécanique", "statut": "Actif"},
-        {"nom": "Électricien poste 3", "pin": "2123", "contact": "", "poste": "Poste 3", "specialite": "Électrique", "statut": "Actif"},
+        {"nom": "Mécanicien poste 1", "pin": "2111", "contact": "", "poste": "Poste 1", "specialite": "Mécanique", "taux_horaire": 5.0, "statut": "Actif"},
+        {"nom": "Électricien poste 1", "pin": "2121", "contact": "", "poste": "Poste 1", "specialite": "Électrique", "taux_horaire": 5.0, "statut": "Actif"},
+        {"nom": "Mécanicien poste 2", "pin": "2112", "contact": "", "poste": "Poste 2", "specialite": "Mécanique", "taux_horaire": 5.0, "statut": "Actif"},
+        {"nom": "Électricien poste 2", "pin": "2122", "contact": "", "poste": "Poste 2", "specialite": "Électrique", "taux_horaire": 5.0, "statut": "Actif"},
+        {"nom": "Mécanicien poste 3", "pin": "2113", "contact": "", "poste": "Poste 3", "specialite": "Mécanique", "taux_horaire": 5.0, "statut": "Actif"},
+        {"nom": "Électricien poste 3", "pin": "2123", "contact": "", "poste": "Poste 3", "specialite": "Électrique", "taux_horaire": 5.0, "statut": "Actif"},
         {
             "nom": "Responsable Maintenance",
             "pin": "2000",
             "contact": "",
             "poste": "Régime journalier",
             "specialite": "Responsable Maintenance",
+            "taux_horaire": 8.0,
             "statut": "Actif",
         },
     ],
@@ -97,13 +107,20 @@ TICKET_COLUMNS = [
     "date_intervention",
     "demandeur",
     "poste_demandeur",
+    "quart_scan",
     "machine",
+    "etat_machine_decl",
+    "debut_arret",
+    "fin_arret",
+    "duree_arret_heures",
     "type_panne",
     "urgence",
     "mode_notification",
     "destinataires_office",
     "destinataires_informes",
     "statut",
+    "intervenant_nom",
+    "duree_mo_minutes",
     "duree_heures",
     "cout_main_oeuvre",
     "piece_rechange",
@@ -117,6 +134,99 @@ def get_supabase() -> Client:
     url = st.secrets["supabase"]["url"]
     key = st.secrets["supabase"]["key"]
     return create_client(url, key)
+
+
+def now_tunis() -> datetime:
+    return datetime.now(TUNIS_TZ)
+
+
+def determiner_quart_actuel() -> tuple[str, str]:
+    maintenant = now_tunis()
+    heure = maintenant.hour
+    date_jour = maintenant.date().isoformat()
+    if 5 <= heure < 13:
+        return date_jour, "06-14"
+    elif 13 <= heure < 21:
+        return date_jour, "14-22"
+    else:
+        return date_jour, "22-06"
+
+
+def poste_label_from_code(code: str) -> str:
+    mapping = {
+        "POSTE1": "Poste 1",
+        "POSTE2": "Poste 2",
+        "POSTE3": "Poste 3",
+    }
+    return mapping.get((code or "").strip().upper(), "")
+
+
+def poste_code_from_label(label: str) -> str:
+    mapping = {
+        "Poste 1": "POSTE1",
+        "Poste 2": "POSTE2",
+        "Poste 3": "POSTE3",
+    }
+    return mapping.get((label or "").strip(), "POSTE1")
+
+
+def enregistrer_prise_de_poste(sb: Client, poste_code: str, demandeur_nom: str) -> tuple[bool, str, str]:
+    date_jour, quart = determiner_quart_actuel()
+    try:
+        sb.table("prises_de_poste").upsert(
+            {
+                "date_jour": date_jour,
+                "poste_code": poste_code.upper(),
+                "quart": quart,
+                "demandeur_nom": demandeur_nom,
+                "heure_scan": now_tunis().isoformat(),
+            },
+            on_conflict="date_jour,poste_code,quart",
+        ).execute()
+        return True, date_jour, quart
+    except Exception as exc:
+        st.error(f"Erreur enregistrement prise de poste : {exc}")
+        return False, date_jour, quart
+
+
+def get_active_demandeur_for_poste(sb: Client, poste_label: str) -> dict | None:
+    date_jour, quart = determiner_quart_actuel()
+    poste_code = poste_code_from_label(poste_label)
+    try:
+        res = (
+            sb.table("prises_de_poste")
+            .select("*")
+            .eq("date_jour", date_jour)
+            .eq("poste_code", poste_code)
+            .eq("quart", quart)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return res.data[0]
+    except Exception:
+        return None
+    return None
+
+
+def compute_duree_arret_heures(debut_str: str, fin_str: str) -> float:
+    if not debut_str or not fin_str:
+        return 0.0
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt1 = datetime.strptime(debut_str.strip(), fmt)
+            break
+        except ValueError:
+            dt1 = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt2 = datetime.strptime(fin_str.strip(), fmt)
+            break
+        except ValueError:
+            dt2 = None
+    if dt1 and dt2 and dt2 >= dt1:
+        return round((dt2 - dt1).total_seconds() / 3600.0, 2)
+    return 0.0
 
 
 def infer_poste_from_label(label: str) -> str | None:
@@ -153,6 +263,16 @@ def infer_specialite(spec_val: str, name_val: str) -> str:
     return "Mécanique"
 
 
+def get_intervenant_taux_horaire(config: dict, intervenant_nom: str) -> float:
+    for iv in config.get("intervenants", []):
+        if iv.get("nom", "").strip().lower() == (intervenant_nom or "").strip().lower():
+            try:
+                return float(iv.get("taux_horaire", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
 def normalize_config(loaded: dict) -> dict:
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     if not loaded:
@@ -165,10 +285,15 @@ def normalize_config(loaded: dict) -> dict:
         norm_m = []
         for m in loaded["machines"]:
             if isinstance(m, str) and m.strip():
-                norm_m.append({"nom": m.strip(), "etat": "Actif"})
+                norm_m.append({"nom": m.strip(), "etat": "Actif", "etat_prod": "En production"})
             elif isinstance(m, dict) and m.get("nom", "").strip():
                 etat = m.get("etat", "Actif")
-                norm_m.append({"nom": m["nom"].strip(), "etat": etat if etat in ("Actif", "En arrêt") else "Actif"})
+                if etat not in ("Actif", "Inactif"):
+                    etat = "Actif"
+                etat_prod = m.get("etat_prod", "En production")
+                if etat_prod not in ("En production", "En arrêt"):
+                    etat_prod = "En production"
+                norm_m.append({"nom": m["nom"].strip(), "etat": etat, "etat_prod": etat_prod})
         if norm_m:
             merged["machines"] = norm_m
 
@@ -230,6 +355,10 @@ def normalize_config(loaded: dict) -> dict:
         for iv in loaded["intervenants"]:
             if isinstance(iv, dict) and iv.get("nom", "").strip():
                 nom = iv["nom"].strip()
+                try:
+                    taux = float(iv.get("taux_horaire", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    taux = 0.0
                 norm_int.append(
                     {
                         "nom": nom,
@@ -237,6 +366,7 @@ def normalize_config(loaded: dict) -> dict:
                         "contact": str(iv.get("contact", "")).strip(),
                         "poste": resolve_poste(iv.get("poste", ""), nom, fallback="Poste 1"),
                         "specialite": infer_specialite(iv.get("specialite", ""), nom),
+                        "taux_horaire": taux,
                         "statut": iv.get("statut", "Actif") if iv.get("statut") in ("Actif", "Inactif") else "Actif",
                     }
                 )
@@ -300,13 +430,23 @@ def save_config(sb: Client, config: dict) -> bool:
             {
                 "id": "default",
                 "data": config,
-                "updated_at": datetime.now().isoformat(),
+                "updated_at": now_tunis().isoformat(),
             }
         ).execute()
         return True
     except Exception as exc:
         st.error(f"Échec sauvegarde configuration : {exc}")
         return False
+
+
+def set_machine_etat_prod(sb: Client, config: dict, machine_nom: str, nouvel_etat_prod: str) -> None:
+    changed = False
+    for m in config.get("machines", []):
+        if m.get("nom") == machine_nom and m.get("etat_prod") != nouvel_etat_prod:
+            m["etat_prod"] = nouvel_etat_prod
+            changed = True
+    if changed:
+        save_config(sb, config)
 
 
 def load_tickets(sb: Client) -> pd.DataFrame:
@@ -318,8 +458,8 @@ def load_tickets(sb: Client) -> pd.DataFrame:
         df = pd.DataFrame(rows)
         for col in TICKET_COLUMNS:
             if col not in df.columns:
-                df[col] = 0 if col in ("urgence", "duree_heures", "cout_main_oeuvre", "cout_pieces") else ""
-        for num_col in ("urgence", "duree_heures", "cout_main_oeuvre", "cout_pieces"):
+                df[col] = 0 if col in ("urgence", "duree_arret_heures", "duree_mo_minutes", "duree_heures", "cout_main_oeuvre", "cout_pieces") else ""
+        for num_col in ("urgence", "duree_arret_heures", "duree_mo_minutes", "duree_heures", "cout_main_oeuvre", "cout_pieces"):
             df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0)
         df["poste_demandeur"] = df.apply(
             lambda r: resolve_poste(str(r.get("poste_demandeur", "")), str(r.get("demandeur", "")), fallback="Poste 1"),
@@ -380,15 +520,6 @@ def get_active_types_panne(config: dict) -> list[str]:
 
 
 def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[dict]:
-    """
-    Groupe 1 — Destinataires d'office :
-    - Magasinier PR du poste concerné + Responsable MPR (Régime journalier)
-    - Responsable Maintenance (Régime journalier)
-    - Intervenant du poste concerné filtré selon le type de panne :
-      * Électrique -> Électricien uniquement (pas le mécanicien)
-      * Mécanique (ou Hydraulique) -> Mécanicien uniquement (pas l'électricien)
-      * Autre / Sécurité -> Mécanicien et Électricien du poste
-    """
     recipients = []
     seen = set()
     panne_low = (type_panne or "").lower()
@@ -408,7 +539,6 @@ def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[
                 }
             )
 
-    # 1. Intervenants du poste concerné (selon spécialité) + Responsable Maintenance (Régime journalier)
     for iv in config.get("intervenants", []):
         if iv.get("statut", "Actif") != "Actif":
             continue
@@ -432,7 +562,6 @@ def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[
         else:
             add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
 
-    # 2. Magasinier PR du poste concerné + Responsable MPR (Régime journalier)
     for pr in config.get("magasin_pr", []):
         if pr.get("statut", "Actif") != "Actif":
             continue
@@ -489,9 +618,10 @@ def build_ticket_action_url(config: dict, ticket_id: str, role_cible: str, user_
 
 def build_whatsapp_message(ticket: dict, config: dict, role_cible: str, user_target: str) -> str:
     action_url = build_ticket_action_url(config, ticket["id"], role_cible, user_target)
+    etat_mach = ticket.get("etat_machine_decl", "En production")
     lines = [
         f"🚨 *DEMANDE D'INTERVENTION — {ticket['id']}*",
-        f"• *Machine :* {ticket['machine']}",
+        f"• *Machine :* {ticket['machine']} ({etat_mach})",
         f"• *Type de panne :* {ticket['type_panne']}",
         f"• *Urgence :* {ticket['urgence']}/5",
         f"• *Demandeur :* {ticket['demandeur']} ({ticket.get('poste_demandeur', '')})",
@@ -541,6 +671,7 @@ query_machine = st.query_params.get("machine", "")
 query_ticket = extract_ticket_id_from_text(st.query_params.get("ticket", ""))
 query_role_param = (st.query_params.get("role", "") or "").strip().lower()
 query_user_param = (st.query_params.get("user", "") or "").strip()
+query_prise_poste = (st.query_params.get("prise_poste", "") or "").strip().upper()
 
 # --- État de session ---
 if "role" not in st.session_state:
@@ -549,6 +680,8 @@ if "user_name" not in st.session_state:
     st.session_state.user_name = ""
 if "user_poste" not in st.session_state:
     st.session_state.user_poste = "Poste 1"
+if "user_quart" not in st.session_state:
+    st.session_state.user_quart = ""
 if "user_specialite" not in st.session_state:
     st.session_state.user_specialite = ""
 if "last_wa_ticket" not in st.session_state:
@@ -561,6 +694,32 @@ if query_ticket and not st.session_state.active_ticket_id:
 
 # --- Barre latérale : Connexion ---
 st.sidebar.title("🏭 MAINTEX")
+
+# Bandeau spécial si l'utilisateur arrive en scannant un QR code de prise de poste
+if query_prise_poste in ("POSTE1", "POSTE2", "POSTE3") and st.session_state.role is None:
+    date_j, quart_j = determiner_quart_actuel()
+    poste_lbl = poste_label_from_code(query_prise_poste)
+    st.warning(f"📍 **Prise de poste détectée : {poste_lbl}** — Date : **{date_j}** | Quart détecté : **{quart_j}**")
+    st.info("Sélectionnez votre nom et saisissez votre code PIN pour valider votre prise de poste sur ce créneau.")
+    dems_qr = [d for d in config.get("demandeurs", []) if d.get("statut", "Actif") == "Actif"]
+    if dems_qr:
+        with st.form("form_prise_poste_qr"):
+            nom_qr = st.selectbox("Votre nom / fonction", [d["nom"] for d in dems_qr])
+            pin_qr = st.text_input("Votre code PIN", type="password")
+            if st.form_submit_button("✅ Valider ma prise de poste", type="primary"):
+                rec = next((d for d in dems_qr if d["nom"] == nom_qr), None)
+                if rec and pin_qr == str(rec.get("pin", "")):
+                    ok, dj, qj = enregistrer_prise_de_poste(supabase, query_prise_poste, nom_qr)
+                    if ok:
+                        st.session_state.role = "Demandeurs"
+                        st.session_state.user_name = nom_qr
+                        st.session_state.user_poste = poste_lbl
+                        st.session_state.user_quart = qj
+                        st.success(f"Prise de poste validée pour **{nom_qr}** sur **{poste_lbl}** ({qj}).")
+                        st.rerun()
+                else:
+                    st.error("Code PIN incorrect.")
+    st.stop()
 
 if st.session_state.role is None:
     st.sidebar.subheader("Connexion")
@@ -663,10 +822,11 @@ if st.session_state.role is None:
             st.session_state.user_name = selected_user_label
             st.session_state.user_poste = selected_user_poste
             st.session_state.user_specialite = selected_user_spec
+            st.session_state.user_quart = ""
             st.rerun()
         else:
             st.sidebar.error("Code PIN incorrect.")
-    st.info("Connectez-vous via le menu de gauche pour accéder à votre espace.")
+    st.info("Connectez-vous via le menu de gauche (ou scannez le QR code de votre poste) pour accéder à votre espace.")
     st.stop()
 
 role = st.session_state.role
@@ -680,7 +840,8 @@ is_resp_maintenance = (
 
 st.sidebar.success(f"Connecté : **{role}** — {st.session_state.user_name}")
 if role != "Administrateur":
-    st.sidebar.caption(f"Poste / Régime : **{st.session_state.user_poste}**")
+    quart_txt = f" | Quart : **{st.session_state.user_quart}**" if st.session_state.user_quart else ""
+    st.sidebar.caption(f"Poste / Régime : **{st.session_state.user_poste}**{quart_txt}")
 if st.session_state.active_ticket_id and role in ("Intervenants", "Magasin PR"):
     st.sidebar.caption(f"Ticket lié : **{st.session_state.active_ticket_id}**")
 
@@ -688,6 +849,7 @@ if st.sidebar.button("Déconnexion", use_container_width=True):
     st.session_state.role = None
     st.session_state.user_name = ""
     st.session_state.user_poste = "Poste 1"
+    st.session_state.user_quart = ""
     st.session_state.user_specialite = ""
     st.session_state.last_wa_ticket = None
     st.rerun()
@@ -714,6 +876,7 @@ else:
         "Historique par machine",
         "Nouvelle demande",
         "QR Codes machines",
+        "QR Codes postes",
         "Administration",
     ]
 
@@ -727,7 +890,7 @@ if page == "Nouvelle demande":
     personnes_optionnelles = get_optional_personnes_a_informer(config)
 
     if not machines_actives:
-        st.warning("Aucune machine n'est actuellement à l'état **Actif**.")
+        st.warning("Aucune machine n'est actuellement à l'état général **Actif**.")
         st.stop()
 
     if not types_actifs:
@@ -738,16 +901,29 @@ if page == "Nouvelle demande":
     if query_machine in machines_actives:
         default_idx = machines_actives.index(query_machine)
 
+    poste_cible = resolve_poste(st.session_state.user_poste, st.session_state.user_name, fallback="Poste 1")
+    active_scan = get_active_demandeur_for_poste(supabase, poste_cible)
+    default_demandeur = st.session_state.user_name
+    date_jour, quart_actuel = determiner_quart_actuel()
+    if active_scan and role == "Demandeurs":
+        default_demandeur = active_scan.get("demandeur_nom", st.session_state.user_name)
+
     col1, col2 = st.columns(2)
     with col1:
         machine = st.selectbox("Machine concernée (Actives)", machines_actives, index=default_idx)
+        etat_machine_decl = st.radio(
+            "État actuel de la machine",
+            ["En production", "En arrêt"],
+            horizontal=True,
+            help="Si vous choisissez 'En arrêt', le chronomètre d'arrêt démarre automatiquement jusqu'à la remise en production par l'intervenant.",
+        )
         type_panne = st.selectbox("Type de panne", types_actifs)
         urgence = st.slider("Niveau d'urgence (1 = faible, 5 = arrêt critique)", 1, 5, 4)
     with col2:
-        demandeur = st.text_input("Demandeur", value=st.session_state.user_name)
+        demandeur = st.text_input("Demandeur", value=default_demandeur)
+        st.caption(f"Quart en cours : **{quart_actuel}** ({date_jour}) — Poste : **{poste_cible}**")
         mode_notif = st.selectbox("Mode de notification", ["WhatsApp", "Appel direct", "Tableau GMAO"])
 
-    poste_cible = resolve_poste(st.session_state.user_poste, demandeur, fallback="Poste 1")
     auto_recipients = get_auto_recipients(config, poste_cible, type_panne)
 
     st.markdown("**1. Destinataires informés d'office (automatiques)**")
@@ -770,7 +946,8 @@ if page == "Nouvelle demande":
     commentaire = st.text_area("Description du problème / symptômes observés")
 
     if st.button("Envoyer la demande", type="primary"):
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
+        debut_arret_val = now_str if etat_machine_decl == "En arrêt" else ""
         office_names = [x["nom"] for x in auto_recipients]
         opt_names = [x["nom"] for x in checked_optionals]
         all_recipients = auto_recipients + checked_optionals
@@ -781,13 +958,20 @@ if page == "Nouvelle demande":
             "date_intervention": "",
             "demandeur": demandeur.strip() or st.session_state.user_name,
             "poste_demandeur": poste_cible,
+            "quart_scan": quart_actuel,
             "machine": machine,
+            "etat_machine_decl": etat_machine_decl,
+            "debut_arret": debut_arret_val,
+            "fin_arret": "",
+            "duree_arret_heures": 0.0,
             "type_panne": type_panne,
             "urgence": int(urgence),
             "mode_notification": mode_notif,
             "destinataires_office": ", ".join(office_names),
             "destinataires_informes": ", ".join(opt_names),
             "statut": "Ouverte",
+            "intervenant_nom": "",
+            "duree_mo_minutes": 0.0,
             "duree_heures": 0.0,
             "cout_main_oeuvre": 0.0,
             "piece_rechange": "",
@@ -795,6 +979,7 @@ if page == "Nouvelle demande":
             "commentaire": commentaire.strip(),
         }
         if create_ticket(supabase, new_row):
+            set_machine_etat_prod(supabase, config, machine, etat_machine_decl)
             wa_links = build_whatsapp_links(new_row, all_recipients, config)
             st.session_state.last_wa_ticket = {
                 "ticket": new_row,
@@ -806,7 +991,7 @@ if page == "Nouvelle demande":
         last_info = st.session_state.last_wa_ticket
         t_data = last_info["ticket"]
         wa_links = last_info.get("wa_links", [])
-        st.success(f"Demande **{t_data['id']}** enregistrée pour **{t_data['machine']}**.")
+        st.success(f"Demande **{t_data['id']}** enregistrée pour **{t_data['machine']}** ({t_data.get('etat_machine_decl', 'En production')}).")
 
         if wa_links:
             st.markdown("**Envoyer sur WhatsApp aux personnes ciblées :**")
@@ -822,7 +1007,7 @@ if page == "Nouvelle demande":
                         unsafe_allow_html=True,
                     )
 
-# --- Page 2 : Suivi demande (Demandeurs uniquement — filtré par poste) ---
+# --- Page 2 : Suivi demande ---
 elif page == "Suivi demande":
     st.header("📋 Suivi de mes demandes")
     user_p = resolve_poste(st.session_state.user_poste, st.session_state.user_name, fallback="Poste 1")
@@ -837,7 +1022,7 @@ elif page == "Suivi demande":
         else:
             st.dataframe(df_user, use_container_width=True, hide_index=True)
 
-# --- Page 3 : Traitement des tickets (Intervenants & Administrateur) ---
+# --- Page 3 : Traitement des tickets ---
 elif page == "Traitement des tickets":
     st.header("🛠️ Traitement des tickets d'intervention")
 
@@ -853,7 +1038,6 @@ elif page == "Traitement des tickets":
         if extracted_id:
             st.session_state.active_ticket_id = extracted_id
 
-        # Filtrage par poste et spécialité pour les intervenants de poste ; vue globale pour Responsable Maintenance et Admin
         if role == "Intervenants" and not is_resp_maintenance:
             df_visible = df_tickets[df_tickets["poste_demandeur"] == st.session_state.user_poste].copy()
             if st.session_state.user_specialite == "Électrique":
@@ -879,41 +1063,89 @@ elif page == "Traitement des tickets":
             current = df_visible[df_visible["id"] == selected_id].iloc[0]
 
             st.subheader(f"Intervention — Ticket {selected_id}")
+            intervenants_actifs = [iv["nom"] for iv in config.get("intervenants", []) if iv.get("statut", "Actif") == "Actif"]
+            default_int_nom = str(current.get("intervenant_nom") or "")
+            if not default_int_nom and role == "Intervenants":
+                default_int_nom = st.session_state.user_name
+            int_idx = intervenants_actifs.index(default_int_nom) if default_int_nom in intervenants_actifs else 0
+
             with st.form("form_update_ticket"):
                 c1, c2, c3 = st.columns(3)
                 with c1:
                     statut_opts = ["Ouverte", "En cours", "Clôturée"]
                     s_idx = statut_opts.index(current["statut"]) if current["statut"] in statut_opts else 0
-                    statut = st.selectbox("Statut", statut_opts, index=s_idx)
+                    statut = st.selectbox("Statut du ticket", statut_opts, index=s_idx)
+                    etat_cur = str(current.get("etat_machine_decl") or "En production")
+                    etat_opts = ["En production", "En arrêt"]
+                    e_idx = etat_opts.index(etat_cur) if etat_cur in etat_opts else 0
+                    nouvel_etat_machine = st.selectbox("État de la machine après intervention", etat_opts, index=e_idx)
                     date_interv = st.text_input(
                         "Date d'intervention",
-                        value=str(current["date_intervention"] or datetime.now().strftime("%Y-%m-%d %H:%M")),
+                        value=str(current["date_intervention"] or now_tunis().strftime("%Y-%m-%d %H:%M:%S")),
                     )
                 with c2:
-                    duree = st.number_input("Durée arrêt / intervention (heures)", min_value=0.0, step=0.5, value=float(current["duree_heures"]))
-                    cout_mo = st.number_input("Coût main-d'œuvre", min_value=0.0, step=10.0, value=float(current["cout_main_oeuvre"]))
+                    if intervenants_actifs:
+                        intervenant_choisi = st.selectbox("Intervenant", intervenants_actifs, index=int_idx)
+                    else:
+                        intervenant_choisi = st.text_input("Intervenant", value=st.session_state.user_name)
+                    taux_h = get_intervenant_taux_horaire(config, intervenant_choisi)
+                    duree_mo_min = st.number_input(
+                        "Temps passé main-d'œuvre (minutes)",
+                        min_value=0.0,
+                        step=5.0,
+                        value=float(current.get("duree_mo_minutes") or 0.0),
+                    )
+                    cout_mo_calc = round((duree_mo_min / 60.0) * taux_h, 3)
+                    st.caption(f"Taux horaire : **{taux_h:.3f} DT/h** → Coût MO calculé : **{cout_mo_calc:.3f} DT**")
                 with c3:
                     st.text_input("Pièce de rechange (Magasin PR)", value=str(current.get("piece_rechange") or ""), disabled=True)
                     st.number_input("Coût pièces détachées (Magasin PR)", value=float(current["cout_pieces"]), disabled=True)
+                    debut_arret_cur = str(current.get("debut_arret") or "")
+                    if debut_arret_cur:
+                        st.caption(f"⏱ Début d'arrêt : **{debut_arret_cur}**")
+                        if current.get("fin_arret"):
+                            st.caption(f"⏹ Fin d'arrêt : **{current.get('fin_arret')}** ({float(current.get('duree_arret_heures') or 0):.2f} h)")
 
                 comm_update = st.text_area("Compte rendu / commentaire technique", value=str(current["commentaire"] or ""))
                 if st.form_submit_button("Enregistrer l'intervention", type="primary"):
+                    debut_arret_val = str(current.get("debut_arret") or "")
+                    fin_arret_val = str(current.get("fin_arret") or "")
+                    duree_arret_h = float(current.get("duree_arret_heures") or 0.0)
+
+                    # Si la machine était en arrêt et repasse en production, on stoppe le chrono automatiquement
+                    if debut_arret_val and nouvel_etat_machine == "En production":
+                        if not fin_arret_val:
+                            fin_arret_val = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
+                        duree_arret_h = compute_duree_arret_heures(debut_arret_val, fin_arret_val)
+                    elif not debut_arret_val and nouvel_etat_machine == "En arrêt":
+                        debut_arret_val = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
+                        fin_arret_val = ""
+                        duree_arret_h = 0.0
+
+                    # Si l'utilisateur est en production (pas d'arrêt), duree_heures = 0.0 (temps d'arrêt machine uniquement)
                     ok = update_ticket(
                         supabase,
                         selected_id,
                         {
                             "statut": statut,
+                            "etat_machine_decl": nouvel_etat_machine,
+                            "debut_arret": debut_arret_val,
+                            "fin_arret": fin_arret_val,
+                            "duree_arret_heures": float(duree_arret_h),
+                            "duree_heures": float(duree_arret_h),
                             "date_intervention": date_interv.strip(),
-                            "duree_heures": float(duree),
-                            "cout_main_oeuvre": float(cout_mo),
+                            "intervenant_nom": intervenant_choisi,
+                            "duree_mo_minutes": float(duree_mo_min),
+                            "cout_main_oeuvre": float(cout_mo_calc),
                             "commentaire": comm_update.strip(),
                         },
                     )
                     if ok:
-                        st.success(f"Ticket **{selected_id}** mis à jour.")
+                        set_machine_etat_prod(supabase, config, str(current["machine"]), nouvel_etat_machine)
+                        st.success(f"Ticket **{selected_id}** mis à jour — Coût MO : **{cout_mo_calc:.3f} DT**.")
                         st.rerun()
 
-# --- Page 4 : Magasin PR (Pièces de rechange & coût) ---
+# --- Page 4 : Magasin PR ---
 elif page == "Pièces de rechange (Ticket)":
     st.header("🔩 Magasin PR — Saisie des pièces de rechange")
 
@@ -960,7 +1192,7 @@ elif page == "Pièces de rechange (Ticket)":
                     )
                 with m2:
                     piece_cout = st.number_input(
-                        "Coût de la pièce de rechange",
+                        "Coût de la pièce de rechange (DT)",
                         min_value=0.0,
                         step=5.0,
                         value=float(current.get("cout_pieces") or 0.0),
@@ -983,14 +1215,14 @@ elif page == "Tableau de bord":
     st.header("📊 Indicateurs de maintenance")
     total_tickets = len(df_tickets)
     ouverts = int((df_tickets["statut"] != "Clôturée").sum()) if not df_tickets.empty else 0
-    heures_tot = float(df_tickets["duree_heures"].sum()) if not df_tickets.empty else 0.0
+    heures_tot = float(df_tickets["duree_arret_heures"].sum()) if not df_tickets.empty else 0.0
     cout_tot = float((df_tickets["cout_main_oeuvre"] + df_tickets["cout_pieces"]).sum()) if not df_tickets.empty else 0.0
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Tickets enregistrés", total_tickets)
     m2.metric("Tickets actifs / ouverts", ouverts)
-    m3.metric("Heures d'arrêt cumulées", f"{heures_tot:.1f} h")
-    m4.metric("Coût total cumulé", f"{cout_tot:,.2f}")
+    m3.metric("Heures d'arrêt machine", f"{heures_tot:.2f} h")
+    m4.metric("Coût total cumulé", f"{cout_tot:,.3f} DT")
 
     if not df_tickets.empty:
         st.subheader("Coûts et heures par machine")
@@ -998,7 +1230,8 @@ elif page == "Tableau de bord":
             df_tickets.groupby("machine", as_index=False)
             .agg(
                 nb_tickets=("id", "count"),
-                heures=("duree_heures", "sum"),
+                heures_arret=("duree_arret_heures", "sum"),
+                minutes_mo=("duree_mo_minutes", "sum"),
                 main_oeuvre=("cout_main_oeuvre", "sum"),
                 pieces=("cout_pieces", "sum"),
             )
@@ -1011,17 +1244,21 @@ elif page == "Historique par machine":
     st.header("🔎 Historique par machine")
     all_machines = get_all_machine_names(config)
     machine_sel = st.selectbox("Choisir une machine", all_machines)
-    etat_mach = next((m.get("etat", "Actif") for m in config.get("machines", []) if m.get("nom") == machine_sel), "Actif")
-    st.caption(f"État actuel de la machine : **{etat_mach}**")
+    m_info = next((m for m in config.get("machines", []) if m.get("nom") == machine_sel), {"etat": "Actif", "etat_prod": "En production"})
+    st.caption(
+        f"Statut général : **{m_info.get('etat', 'Actif')}** | "
+        f"État de fonctionnement : **{m_info.get('etat_prod', 'En production')}**"
+    )
 
     sub = df_tickets[df_tickets["machine"] == machine_sel] if not df_tickets.empty else pd.DataFrame()
     if sub.empty:
         st.info(f"Aucune intervention enregistrée sur **{machine_sel}**.")
     else:
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Interventions", len(sub))
-        c2.metric("Durée cumulée", f"{sub['duree_heures'].sum():.1f} h")
-        c3.metric("Coût cumulé", f"{(sub['cout_main_oeuvre'] + sub['cout_pieces']).sum():,.2f}")
+        c2.metric("Arrêt cumulé", f"{sub['duree_arret_heures'].sum():.2f} h")
+        c3.metric("Temps MO cumulé", f"{sub['duree_mo_minutes'].sum():.0f} min")
+        c4.metric("Coût cumulé", f"{(sub['cout_main_oeuvre'] + sub['cout_pieces']).sum():,.3f} DT")
         st.dataframe(sub, use_container_width=True, hide_index=True)
 
 # --- Page 7 : QR Codes machines ---
@@ -1033,14 +1270,28 @@ elif page == "QR Codes machines":
     for idx, m_obj in enumerate(machines_list):
         mach = m_obj.get("nom", "")
         etat = m_obj.get("etat", "Actif")
+        etat_prod = m_obj.get("etat_prod", "En production")
         safe_param = mach.replace(" ", "+")
         sep = "&" if "?" in base_url else "?"
         target_url = f"{base_url.rstrip('/')}{sep}machine={safe_param}" if base_url else mach
         with cols[idx % 3]:
-            st.image(make_qr_bytes(target_url), caption=f"{mach} [{etat}]", width=180)
+            st.image(make_qr_bytes(target_url), caption=f"{mach} [{etat} / {etat_prod}]", width=180)
             st.caption(target_url)
 
-# --- Page 8 : Administration / Mini-Admin (Responsable Maintenance) ---
+# --- Page 8 : QR Codes postes ---
+elif page == "QR Codes postes":
+    st.header("📍 QR Codes de prise de poste (3x8)")
+    base_url = st.text_input("URL de base de l'application", value=config.get("app_url", ""), key="base_url_postes")
+    st.info("Affichez ces 3 QR codes aux postes respectifs. Chaque demandeur qui scanne le QR code à son arrivée est automatiquement affecté au quart détecté (06-14, 14-22 ou 22-06).")
+    cols = st.columns(3)
+    for idx, (code, label) in enumerate(POSTE_QR_CODES):
+        sep = "&" if "?" in base_url else "?"
+        target_url = f"{base_url.rstrip('/')}{sep}prise_poste={code}" if base_url else f"?prise_poste={code}"
+        with cols[idx]:
+            st.image(make_qr_bytes(target_url), caption=label, width=200)
+            st.caption(target_url)
+
+# --- Page 9 : Administration / Mini-Admin ---
 elif page in ("Administration", "Gestion (Mini-Admin)"):
     is_full_admin = role == "Administrateur"
     st.header("⚙️ Administration complète" if is_full_admin else "⚙️ Gestion Maintenance (Mini-Admin)")
@@ -1060,20 +1311,22 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
 
     # --- Onglet 1 : Machines ---
     with tabs[0]:
-        st.subheader("Machines (Ajouter / Modifier / Supprimer)")
+        st.subheader("Machines (Statut général Actif/Inactif + État En production/En arrêt)")
         machines_list = config.get("machines", [])
         if machines_list:
             st.dataframe(pd.DataFrame(machines_list), use_container_width=True, hide_index=True)
 
         with st.form("form_add_mach", clear_on_submit=True):
-            c1, c2 = st.columns([3, 1])
+            c1, c2, c3 = st.columns([2.5, 1.2, 1.3])
             with c1:
                 m_nom = st.text_input("Nom de la machine")
             with c2:
-                m_etat = st.selectbox("État", ["Actif", "En arrêt"])
+                m_etat = st.selectbox("Statut général", ["Actif", "Inactif"])
+            with c3:
+                m_prod = st.selectbox("État fonctionnement", ["En production", "En arrêt"])
             if st.form_submit_button("Ajouter la machine", type="primary"):
                 if m_nom.strip():
-                    machines_list.append({"nom": m_nom.strip(), "etat": m_etat})
+                    machines_list.append({"nom": m_nom.strip(), "etat": m_etat, "etat_prod": m_prod})
                     config["machines"] = machines_list
                     if save_config(supabase, config):
                         st.success("Machine ajoutée.")
@@ -1085,16 +1338,18 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
             idx_m = m_names.index(sel_m)
             cur_m = machines_list[idx_m]
             with st.form("form_edit_mach"):
-                ec1, ec2 = st.columns([3, 1])
+                ec1, ec2, ec3 = st.columns([2.5, 1.2, 1.3])
                 with ec1:
                     em_nom = st.text_input("Nom", value=cur_m["nom"])
                 with ec2:
-                    em_etat = st.selectbox("État", ["Actif", "En arrêt"], index=0 if cur_m["etat"] == "Actif" else 1)
+                    em_etat = st.selectbox("Statut général", ["Actif", "Inactif"], index=0 if cur_m.get("etat", "Actif") == "Actif" else 1)
+                with ec3:
+                    em_prod = st.selectbox("État fonctionnement", ["En production", "En arrêt"], index=0 if cur_m.get("etat_prod", "En production") == "En production" else 1)
                 b1, b2 = st.columns(2)
                 save_m = b1.form_submit_button("Enregistrer")
                 del_m = b2.form_submit_button("Supprimer la machine")
                 if save_m and em_nom.strip():
-                    machines_list[idx_m] = {"nom": em_nom.strip(), "etat": em_etat}
+                    machines_list[idx_m] = {"nom": em_nom.strip(), "etat": em_etat, "etat_prod": em_prod}
                     config["machines"] = machines_list
                     if save_config(supabase, config):
                         st.success("Machine modifiée.")
@@ -1202,19 +1457,20 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
 
     # --- Onglet 4 : Intervenants ---
     with tabs[3]:
-        st.subheader("Intervenants (Mécaniciens, Électriciens, Responsable Maintenance)")
+        st.subheader("Intervenants (Taux horaire DT/h pour calcul automatique MO)")
         int_list = config.get("intervenants", [])
         if int_list:
             st.dataframe(pd.DataFrame(int_list), use_container_width=True, hide_index=True)
 
         with st.form("form_add_int", clear_on_submit=True):
-            c1, c2, c3, c4, c5, c6 = st.columns([2.2, 1.1, 1.8, 1.5, 1.6, 1.1])
+            c1, c2, c3, c4, c5, c6, c7 = st.columns([2, 1, 1.6, 1.4, 1.5, 1.2, 1])
             i_nom = c1.text_input("Nom / Fonction")
             i_pin = c2.text_input("PIN", value="2222")
-            i_tel = c3.text_input("Téléphone WhatsApp")
+            i_tel = c3.text_input("Téléphone")
             i_poste = c4.selectbox("Poste / Régime", POSTE_OPTIONS)
             i_spec = c5.selectbox("Spécialité", SPECIALITE_OPTIONS)
-            i_st = c6.selectbox("Statut", ["Actif", "Inactif"])
+            i_taux = c6.number_input("Taux horaire (DT/h)", min_value=0.0, step=0.5, value=5.0)
+            i_st = c7.selectbox("Statut", ["Actif", "Inactif"])
             if st.form_submit_button("Ajouter l'intervenant", type="primary") and i_nom.strip():
                 int_list.append(
                     {
@@ -1223,6 +1479,7 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
                         "contact": i_tel.strip(),
                         "poste": i_poste,
                         "specialite": i_spec,
+                        "taux_horaire": float(i_taux),
                         "statut": i_st,
                     }
                 )
@@ -1237,13 +1494,14 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
             idx_i = i_names.index(sel_i)
             cur_i = int_list[idx_i]
             with st.form("form_edit_int"):
-                c1, c2, c3, c4, c5, c6 = st.columns([2.2, 1.1, 1.8, 1.5, 1.6, 1.1])
+                c1, c2, c3, c4, c5, c6, c7 = st.columns([2, 1, 1.6, 1.4, 1.5, 1.2, 1])
                 ei_nom = c1.text_input("Nom", value=cur_i["nom"])
                 ei_pin = c2.text_input("PIN", value=str(cur_i["pin"]))
                 ei_tel = c3.text_input("Téléphone", value=cur_i.get("contact", ""))
                 ei_poste = c4.selectbox("Poste", POSTE_OPTIONS, index=POSTE_OPTIONS.index(cur_i["poste"]) if cur_i["poste"] in POSTE_OPTIONS else 0)
                 ei_spec = c5.selectbox("Spécialité", SPECIALITE_OPTIONS, index=SPECIALITE_OPTIONS.index(cur_i["specialite"]) if cur_i["specialite"] in SPECIALITE_OPTIONS else 0)
-                ei_st = c6.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_i["statut"] == "Actif" else 1)
+                ei_taux = c6.number_input("Taux horaire (DT/h)", min_value=0.0, step=0.5, value=float(cur_i.get("taux_horaire", 0.0) or 0.0))
+                ei_st = c7.selectbox("Statut", ["Actif", "Inactif"], index=0 if cur_i["statut"] == "Actif" else 1)
                 b1, b2 = st.columns(2)
                 if b1.form_submit_button("Enregistrer") and ei_nom.strip():
                     int_list[idx_i] = {
@@ -1252,6 +1510,7 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
                         "contact": ei_tel.strip(),
                         "poste": ei_poste,
                         "specialite": ei_spec,
+                        "taux_horaire": float(ei_taux),
                         "statut": ei_st,
                     }
                     config["intervenants"] = int_list
@@ -1355,7 +1614,7 @@ elif page in ("Administration", "Gestion (Mini-Admin)"):
                         st.success("Supprimé.")
                         st.rerun()
 
-    # --- Onglet 7 : Administrateurs & URL (Administrateur uniquement) ---
+    # --- Onglet 7 : Administrateurs & URL ---
     if is_full_admin:
         with tabs[6]:
             st.subheader("Administrateurs (Accès réservé à l'Administrateur)")
