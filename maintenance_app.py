@@ -170,7 +170,13 @@ def poste_code_from_label(label: str) -> str:
     return mapping.get((label or "").strip(), "POSTE1")
 
 
-def enregistrer_prise_de_poste(sb: Client, poste_code: str, demandeur_nom: str) -> tuple[bool, str, str]:
+def enregistrer_prise_de_poste(
+    sb: Client,
+    poste_code: str,
+    demandeur_nom: str,
+    role_val: str = "Demandeurs",
+    specialite_val: str = "",
+) -> tuple[bool, str, str]:
     date_jour, quart = determiner_quart_actuel()
     try:
         sb.table("prises_de_poste").upsert(
@@ -178,10 +184,12 @@ def enregistrer_prise_de_poste(sb: Client, poste_code: str, demandeur_nom: str) 
                 "date_jour": date_jour,
                 "poste_code": poste_code.upper(),
                 "quart": quart,
+                "role": role_val,
+                "specialite": specialite_val,
                 "demandeur_nom": demandeur_nom,
                 "heure_scan": now_tunis().isoformat(),
             },
-            on_conflict="date_jour,poste_code,quart",
+            on_conflict="date_jour,poste_code,quart,role,specialite",
         ).execute()
         return True, date_jour, quart
     except Exception as exc:
@@ -189,7 +197,7 @@ def enregistrer_prise_de_poste(sb: Client, poste_code: str, demandeur_nom: str) 
         return False, date_jour, quart
 
 
-def get_active_demandeur_for_poste(sb: Client, poste_label: str) -> dict | None:
+def get_active_scans_for_poste(sb: Client, poste_label: str) -> list[dict]:
     date_jour, quart = determiner_quart_actuel()
     poste_code = poste_code_from_label(poste_label)
     try:
@@ -199,31 +207,38 @@ def get_active_demandeur_for_poste(sb: Client, poste_label: str) -> dict | None:
             .eq("date_jour", date_jour)
             .eq("poste_code", poste_code)
             .eq("quart", quart)
-            .limit(1)
             .execute()
         )
-        if res.data:
-            return res.data[0]
+        return res.data or []
     except Exception:
-        return None
-    return None
+        return []
+
+
+def get_active_demandeur_for_poste(sb: Client, poste_label: str) -> dict | None:
+    scans = get_active_scans_for_poste(sb, poste_label)
+    for sc in scans:
+        if sc.get("role") == "Demandeurs":
+            return sc
+    return scans[0] if scans else None
 
 
 def compute_duree_arret_heures(debut_str: str, fin_str: str) -> float:
     if not debut_str or not fin_str:
         return 0.0
+    dt1 = None
+    dt2 = None
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
             dt1 = datetime.strptime(debut_str.strip(), fmt)
             break
         except ValueError:
-            dt1 = None
+            pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
             dt2 = datetime.strptime(fin_str.strip(), fmt)
             break
         except ValueError:
-            dt2 = None
+            pass
     if dt1 and dt2 and dt2 >= dt1:
         return round((dt2 - dt1).total_seconds() / 3600.0, 2)
     return 0.0
@@ -271,6 +286,15 @@ def get_intervenant_taux_horaire(config: dict, intervenant_nom: str) -> float:
             except (TypeError, ValueError):
                 return 0.0
     return 0.0
+
+
+def find_contact_in_config(config: dict, nom: str) -> str:
+    low = (nom or "").strip().lower()
+    for section in ("demandeurs", "intervenants", "magasin_pr", "administrateurs", "personnes_a_informer"):
+        for item in config.get(section, []):
+            if item.get("nom", "").strip().lower() == low:
+                return (item.get("contact") or "").strip()
+    return ""
 
 
 def normalize_config(loaded: dict) -> dict:
@@ -519,7 +543,12 @@ def get_active_types_panne(config: dict) -> list[str]:
     ]
 
 
-def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[dict]:
+def get_auto_recipients(
+    config: dict,
+    user_poste: str,
+    type_panne: str,
+    scans_actifs: list[dict] | None = None,
+) -> list[dict]:
     recipients = []
     seen = set()
     panne_low = (type_panne or "").lower()
@@ -539,6 +568,42 @@ def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[
                 }
             )
 
+    scans = scans_actifs or []
+    scanned_int_meca = []
+    scanned_int_elec = []
+    scanned_int_any = []
+    scanned_pr = []
+
+    for sc in scans:
+        nom_sc = (sc.get("demandeur_nom") or "").strip()
+        role_sc = (sc.get("role") or "").strip()
+        spec_sc = infer_specialite(sc.get("specialite", ""), nom_sc)
+        if not nom_sc:
+            continue
+        if role_sc == "Intervenants":
+            scanned_int_any.append((nom_sc, spec_sc))
+            if spec_sc == "Mécanique":
+                scanned_int_meca.append(nom_sc)
+            elif spec_sc == "Électrique":
+                scanned_int_elec.append(nom_sc)
+        elif role_sc == "Magasin PR":
+            scanned_pr.append(nom_sc)
+
+    # 1. Intervenants : priorité aux scans actifs du poste/quart, sinon configuration fixe
+    added_scanned_int = False
+    if is_elec and not is_meca and scanned_int_elec:
+        for nom_sc in scanned_int_elec:
+            add_rec(nom_sc, find_contact_in_config(config, nom_sc), "Intervenants", nom_sc)
+            added_scanned_int = True
+    elif is_meca and not is_elec and scanned_int_meca:
+        for nom_sc in scanned_int_meca:
+            add_rec(nom_sc, find_contact_in_config(config, nom_sc), "Intervenants", nom_sc)
+            added_scanned_int = True
+    elif not is_elec and not is_meca and scanned_int_any:
+        for nom_sc, _ in scanned_int_any:
+            add_rec(nom_sc, find_contact_in_config(config, nom_sc), "Intervenants", nom_sc)
+            added_scanned_int = True
+
     for iv in config.get("intervenants", []):
         if iv.get("statut", "Actif") != "Actif":
             continue
@@ -548,6 +613,9 @@ def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[
 
         if spec == "Responsable Maintenance" or poste == "Régime journalier":
             add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
+            continue
+
+        if added_scanned_int:
             continue
 
         if poste != user_poste:
@@ -562,12 +630,17 @@ def get_auto_recipients(config: dict, user_poste: str, type_panne: str) -> list[
         else:
             add_rec(nom, iv.get("contact", ""), "Intervenants", nom)
 
+    # 2. Magasin PR : priorité aux scans actifs du poste/quart, sinon configuration fixe
+    if scanned_pr:
+        for nom_sc in scanned_pr:
+            add_rec(nom_sc, find_contact_in_config(config, nom_sc), "Magasin PR", nom_sc)
+
     for pr in config.get("magasin_pr", []):
         if pr.get("statut", "Actif") != "Actif":
             continue
         nom = pr.get("nom", "").strip()
         poste = resolve_poste(pr.get("poste", ""), nom, fallback="Poste 1")
-        if poste == user_poste or poste == "Régime journalier":
+        if poste == "Régime journalier" or (not scanned_pr and poste == user_poste):
             add_rec(nom, pr.get("contact", ""), "Magasin PR", nom)
 
     return recipients
@@ -695,30 +768,42 @@ if query_ticket and not st.session_state.active_ticket_id:
 # --- Barre latérale : Connexion ---
 st.sidebar.title("🏭 MAINTEX")
 
-# Bandeau spécial si l'utilisateur arrive en scannant un QR code de prise de poste
+# Bandeau spécial si un membre de l'équipe scanne un QR code de prise de poste
 if query_prise_poste in ("POSTE1", "POSTE2", "POSTE3") and st.session_state.role is None:
     date_j, quart_j = determiner_quart_actuel()
     poste_lbl = poste_label_from_code(query_prise_poste)
     st.warning(f"📍 **Prise de poste détectée : {poste_lbl}** — Date : **{date_j}** | Quart détecté : **{quart_j}**")
-    st.info("Sélectionnez votre nom et saisissez votre code PIN pour valider votre prise de poste sur ce créneau.")
-    dems_qr = [d for d in config.get("demandeurs", []) if d.get("statut", "Actif") == "Actif"]
-    if dems_qr:
+    st.info("Choisissez votre profil, votre nom et saisissez votre code PIN pour vous affecter à ce poste sur ce quart (y compris en cas de permutation ou renfort journalier).")
+
+    role_qr = st.selectbox("Votre profil", ["Demandeurs", "Intervenants", "Magasin PR"], key="qr_role_select")
+    if role_qr == "Demandeurs":
+        liste_qr = [d for d in config.get("demandeurs", []) if d.get("statut", "Actif") == "Actif"]
+    elif role_qr == "Intervenants":
+        liste_qr = [iv for iv in config.get("intervenants", []) if iv.get("statut", "Actif") == "Actif"]
+    else:
+        liste_qr = [pr for pr in config.get("magasin_pr", []) if pr.get("statut", "Actif") == "Actif"]
+
+    if liste_qr:
         with st.form("form_prise_poste_qr"):
-            nom_qr = st.selectbox("Votre nom / fonction", [d["nom"] for d in dems_qr])
+            nom_qr = st.selectbox("Votre nom / fonction", [u["nom"] for u in liste_qr])
             pin_qr = st.text_input("Votre code PIN", type="password")
             if st.form_submit_button("✅ Valider ma prise de poste", type="primary"):
-                rec = next((d for d in dems_qr if d["nom"] == nom_qr), None)
+                rec = next((u for u in liste_qr if u["nom"] == nom_qr), None)
                 if rec and pin_qr == str(rec.get("pin", "")):
-                    ok, dj, qj = enregistrer_prise_de_poste(supabase, query_prise_poste, nom_qr)
+                    spec_qr = infer_specialite(rec.get("specialite", ""), nom_qr) if role_qr == "Intervenants" else ""
+                    ok, dj, qj = enregistrer_prise_de_poste(supabase, query_prise_poste, nom_qr, role_qr, spec_qr)
                     if ok:
-                        st.session_state.role = "Demandeurs"
+                        st.session_state.role = role_qr
                         st.session_state.user_name = nom_qr
                         st.session_state.user_poste = poste_lbl
                         st.session_state.user_quart = qj
-                        st.success(f"Prise de poste validée pour **{nom_qr}** sur **{poste_lbl}** ({qj}).")
+                        st.session_state.user_specialite = spec_qr
+                        st.success(f"Prise de poste validée pour **{nom_qr}** ({role_qr}) sur **{poste_lbl}** ({qj}).")
                         st.rerun()
                 else:
                     st.error("Code PIN incorrect.")
+    else:
+        st.warning(f"Aucun utilisateur actif dans le profil {role_qr}.")
     st.stop()
 
 if st.session_state.role is None:
@@ -902,7 +987,8 @@ if page == "Nouvelle demande":
         default_idx = machines_actives.index(query_machine)
 
     poste_cible = resolve_poste(st.session_state.user_poste, st.session_state.user_name, fallback="Poste 1")
-    active_scan = get_active_demandeur_for_poste(supabase, poste_cible)
+    scans_actifs = get_active_scans_for_poste(supabase, poste_cible)
+    active_scan = next((sc for sc in scans_actifs if sc.get("role") == "Demandeurs"), None)
     default_demandeur = st.session_state.user_name
     date_jour, quart_actuel = determiner_quart_actuel()
     if active_scan and role == "Demandeurs":
@@ -924,7 +1010,7 @@ if page == "Nouvelle demande":
         st.caption(f"Quart en cours : **{quart_actuel}** ({date_jour}) — Poste : **{poste_cible}**")
         mode_notif = st.selectbox("Mode de notification", ["WhatsApp", "Appel direct", "Tableau GMAO"])
 
-    auto_recipients = get_auto_recipients(config, poste_cible, type_panne)
+    auto_recipients = get_auto_recipients(config, poste_cible, type_panne, scans_actifs)
 
     st.markdown("**1. Destinataires informés d'office (automatiques)**")
     if auto_recipients:
@@ -1112,7 +1198,6 @@ elif page == "Traitement des tickets":
                     fin_arret_val = str(current.get("fin_arret") or "")
                     duree_arret_h = float(current.get("duree_arret_heures") or 0.0)
 
-                    # Si la machine était en arrêt et repasse en production, on stoppe le chrono automatiquement
                     if debut_arret_val and nouvel_etat_machine == "En production":
                         if not fin_arret_val:
                             fin_arret_val = now_tunis().strftime("%Y-%m-%d %H:%M:%S")
@@ -1122,7 +1207,6 @@ elif page == "Traitement des tickets":
                         fin_arret_val = ""
                         duree_arret_h = 0.0
 
-                    # Si l'utilisateur est en production (pas d'arrêt), duree_heures = 0.0 (temps d'arrêt machine uniquement)
                     ok = update_ticket(
                         supabase,
                         selected_id,
@@ -1282,7 +1366,7 @@ elif page == "QR Codes machines":
 elif page == "QR Codes postes":
     st.header("📍 QR Codes de prise de poste (3x8)")
     base_url = st.text_input("URL de base de l'application", value=config.get("app_url", ""), key="base_url_postes")
-    st.info("Affichez ces 3 QR codes aux postes respectifs. Chaque demandeur qui scanne le QR code à son arrivée est automatiquement affecté au quart détecté (06-14, 14-22 ou 22-06).")
+    st.info("Affichez ces 3 QR codes aux postes respectifs. Chaque membre de l'équipe (demandeur, intervenant, magasinier PR ou journalier) qui scanne le QR code à son arrivée est automatiquement affecté au quart détecté (06-14, 14-22 ou 22-06).")
     cols = st.columns(3)
     for idx, (code, label) in enumerate(POSTE_QR_CODES):
         sep = "&" if "?" in base_url else "?"
